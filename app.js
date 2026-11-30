@@ -5,7 +5,7 @@
 // The dashboard is drawn on a fixed 1920×1080 stage (the size the mockups use) and
 // scaled to fit the screen, so it always runs sideways and fills a 16:9 display.
 
-const VERSION = '0.3.0';
+const VERSION = '0.4.0';
 const SETTINGS_KEY = 'deskbuddy.settings'; // never rename: the phone would lose its setup
 const DEFAULTS = {
   stop: '', stopName: '', stopRoad: '', lat: null, lng: null,
@@ -16,6 +16,8 @@ const DEFAULTS = {
   nightStart: '23:30', nightEnd: '06:00',
   h12: true,
   rotate: true, // switch between the clock and bus pages on its own
+  homeStops: [], // more stops around home to watch: [{ code, name, road, walk }]
+  trips: [], // destinations: [{ name, to: [stop codes there] }]
 };
 const STAGE_W = 1920, STAGE_H = 1080;
 const PAGES = ['clock', 'bus'];
@@ -53,6 +55,8 @@ function loadSettings() {
   const s = { ...DEFAULTS, ...saved };
   if (!Array.isArray(s.services)) s.services = [];
   if (typeof s.rotate !== 'boolean') s.rotate = true;
+  if (!Array.isArray(s.homeStops)) s.homeStops = [];
+  if (!Array.isArray(s.trips)) s.trips = [];
   return s;
 }
 function saveSettings() {
@@ -77,6 +81,25 @@ function applyUrlParams() {
   const walk = intIn(p.get('walk'), 0, 30);
   if (walk !== null) S.walk = walk;
   if (p.has('svc')) S.services = p.get('svc').split(',').map((x) => x.trim()).filter(Boolean);
+  // Destinations, set up from the Mac with a one-time link (kept on the phone only):
+  //   home=12345:2,12346:3   stops around home, each with its walk in minutes (first = main stop)
+  //   trips=Office~11111.11112,Gym~22222   name~stops at that place
+  if (p.has('home')) {
+    const list = p.get('home').split(',').map((x) => x.trim().split(':')).filter(([c]) => /^\d{5}$/.test(c || ''))
+      .map(([code, w]) => ({ code, name: '', road: '', walk: intIn(w, 0, 30) ?? S.walk }));
+    if (list.length) {
+      const [first, ...rest] = list;
+      if (first.code !== S.stop) Object.assign(S, { stop: first.code, stopName: '', stopRoad: '', lat: null, lng: null, services: [] });
+      S.walk = first.walk;
+      S.homeStops = rest;
+    }
+  }
+  if (p.has('trips')) {
+    S.trips = p.get('trips').split(',').map((x) => {
+      const [name, codes = ''] = x.split('~');
+      return { name: name.trim(), to: codes.split('.').map((c) => c.trim()).filter((c) => /^\d{5}$/.test(c)) };
+    }).filter((t) => t.name && t.to.length).slice(0, 4);
+  }
   saveSettings();
   history.replaceState(null, '', location.pathname);
 }
@@ -148,7 +171,7 @@ const UMBRELLA_SVG = '<svg viewBox="0 0 12 8" shape-rendering="crispEdges" aria-
 // Moods: idle, happy (hops now and then), excited (bouncing), run, rain (umbrella), sleep (zzz).
 const buddies = {};
 function addBuddy(name, container, { mood = 'idle', page: home = null, wander = false, walking = false } = {}) {
-  container.insertAdjacentHTML('beforeend', `<div class="buddy${walking ? ' walking' : ''}" data-mood="${mood}">`
+  container.insertAdjacentHTML('beforeend', `<div class="buddy${walking ? ' walking' : ''}" data-mood="${mood}" aria-hidden="true">`
     + '<div class="bd-say"></div>'
     + `<div class="bd-umbrella">${UMBRELLA_SVG}</div>`
     + `<div class="bd-hop"><div class="bd-breath"><div class="bd-flip">${BUDDY_SVG}</div></div></div>`
@@ -246,22 +269,91 @@ function loadStops() {
   return stopsPromise;
 }
 
-// A stop set by URL only has its code; fill in its name and position (used for weather).
+// Stops set by URL only have codes; fill in names and the main stop's position (used for
+// weather). With destinations but no extra stops, also watch every stop within 220 m of
+// the main one: buses in different directions leave from different sides of the road.
 async function resolveStopDetails() {
-  if (!S.stop || (S.stopName && S.lat != null)) return;
+  const needNames = (S.stop && (!S.stopName || S.lat == null)) || S.homeStops.some((h) => !h.name);
+  const needNearby = S.stop && S.trips.length && !S.homeStops.length;
+  if (!needNames && !needNearby) return;
   try {
-    const st = (await loadStops()).find((s) => s.code === S.stop);
-    if (!st) return;
-    Object.assign(S, { stopName: st.name, stopRoad: st.road, lat: st.lat, lng: st.lng });
+    const stops = await loadStops();
+    const byCode = new Map(stops.map((s) => [s.code, s]));
+    const st = byCode.get(S.stop);
+    if (st) Object.assign(S, { stopName: st.name, stopRoad: st.road, lat: st.lat, lng: st.lng });
+    for (const h of S.homeStops) {
+      const x = byCode.get(h.code);
+      if (x) Object.assign(h, { name: x.name, road: x.road });
+    }
+    if (needNearby && st) {
+      S.homeStops = stops.filter((x) => x.code !== S.stop)
+        .map((x) => ({ x, d: metres(st.lat, st.lng, x.lat, x.lng) })).filter(({ d }) => d <= 220)
+        .sort((a, b) => a.d - b.d).slice(0, 5)
+        .map(({ x, d }) => ({ code: x.code, name: x.name, road: x.road, walk: S.walk + Math.ceil(d / 80) }));
+    }
     saveSettings();
     wxLastTry = 0;
+    busLastTry = 0;
+    reachKey = '';
     invalidate();
   } catch { /* cosmetic: try again next start */ }
 }
 
+/* ---------- destinations: which buses from your stops go where ---------- */
+
+const SERVICES_URL = 'https://data.busrouter.sg/v1/services.min.json';
+const MAX_STOPS_AWAY = 20; // ignore long loops that only get there eventually
+const MIN_PER_STOP = 1.6; // rough minutes per stop, to compare a near stop with a far one
+let routes = null, routesAt = 0, routesBusy = false, reach = null, reachKey = '';
+
+const tripsMode = () => !!S.stop && S.trips.length > 0;
+function origins() {
+  if (!S.stop) return [];
+  return [{ code: S.stop, name: S.stopName, road: S.stopRoad, walk: S.walk }, ...S.homeStops.filter((h) => h.code !== S.stop)];
+}
+
+// The route list (every service's stops, in order, both directions): ~250 KB, refreshed daily.
+async function maybeLoadRoutes() {
+  if (!tripsMode() || routesBusy || (routes && Date.now() - routesAt < 24 * 3600000)) return;
+  routesBusy = true;
+  try {
+    routes = await fetchJSON(SERVICES_URL, { ms: 30000, cache: 'default' });
+    routesAt = Date.now();
+    reachKey = '';
+  } catch { /* try again on a later tick */ } finally { routesBusy = false; }
+}
+
+// reach[stop][service] = { tripIndex: stops until that destination }
+function ensureReach() {
+  if (!routes) return null;
+  const key = JSON.stringify([origins().map((o) => o.code), S.trips]);
+  if (reach && key === reachKey) return reach;
+  reach = {};
+  for (const o of origins()) {
+    const perSvc = {};
+    for (const [no, svc] of Object.entries(routes)) {
+      for (const r of (svc && svc.routes) || []) {
+        r.forEach((code, i) => {
+          if (code !== o.code) return;
+          const after = r.slice(i + 1, i + 1 + MAX_STOPS_AWAY);
+          S.trips.forEach((t, ti) => {
+            const k = after.findIndex((c) => t.to.includes(c));
+            if (k < 0) return;
+            const m = (perSvc[no] = perSvc[no] || {});
+            if (!(ti in m) || k + 1 < m[ti]) m[ti] = k + 1;
+          });
+        });
+      }
+    }
+    reach[o.code] = perSvc;
+  }
+  reachKey = key;
+  return reach;
+}
+
 /* ---------- bus ---------- */
 
-let bus = { services: [], fetchedAt: 0, error: '' };
+let bus = { services: [], byStop: {}, fetchedAt: 0, error: '' };
 let busBusy = false, busLastTry = 0, injectedUntil = 0;
 let currentPlan = null, dismissed = null;
 
@@ -280,14 +372,20 @@ function normalizeServices(list) {
   }).filter((s) => s.no);
 }
 
+// Arrivals for the main stop, or for every watched stop when you have destinations.
 async function fetchBus() {
   const stop = S.stop;
-  if (!stop) return;
-  try {
-    const j = await fetchJSON(BUS_URL + encodeURIComponent(stop));
-    if (stop !== S.stop || Date.now() < injectedUntil) return; // stop changed mid-flight, or test data is in use
-    bus = { services: normalizeServices(j && j.services), fetchedAt: Date.now(), error: '' };
-  } catch (e) {
+  const codes = tripsMode() ? origins().map((o) => o.code) : stop ? [stop] : [];
+  if (!codes.length) return;
+  const got = await Promise.all(codes.map((c) => fetchJSON(BUS_URL + encodeURIComponent(c))
+    .then((j) => [c, normalizeServices(j && j.services)]).catch((e) => [c, null, e])));
+  if (stop !== S.stop || Date.now() < injectedUntil) return; // stop changed mid-flight, or test data is in use
+  const ok = got.filter((g) => g[1]);
+  if (ok.length) {
+    const byStop = Object.fromEntries(ok.map(([c, s]) => [c, s]));
+    bus = { services: byStop[stop] || [], byStop, fetchedAt: Date.now(), error: ok.length < got.length ? 'partial' : '' };
+  } else {
+    const e = got[0][2];
     bus.error = e && e.name === 'AbortError' ? 'timeout' : 'offline';
   }
   renderStatus();
@@ -348,6 +446,7 @@ let lastBusKey = '', lastLine = '', prevRowKeys = new Set();
 function invalidate() { lastBusKey = ''; lastLine = ''; lastMinute = ''; }
 
 function renderBus(now) {
+  if (tripsMode()) { renderTrips(now); return; }
   const nowMs = now.getTime();
   const lm = leaveMode(now);
   const age = nowMs - bus.fetchedAt;
@@ -416,31 +515,113 @@ function renderBus(now) {
     if (!rows) rows = '<div class="side-note">No other buses due.</div>';
   }
 
-  const key = [cls, S.stop, S.stopName, label, big, svc, meta, hint, rows].join('\u0001');
-  if (key !== lastBusKey) {
-    lastBusKey = key;
-    $('bus-main').className = `card main ${cls}`;
-    $('bus-title').textContent = S.stop ? `Bus · ${S.stopName || `Stop ${S.stop}`}` : 'Bus';
-    $('main-label').textContent = label;
-    tickText($('main-big'), big);
-    $('main-big').classList.toggle('long', big.length > 6);
-    $('main-svc').innerHTML = svc;
-    $('main-meta').textContent = meta;
-    $('main-hint').textContent = hint;
-    $('side-rows').innerHTML = rows;
-    enterRows(false);
+  paintBus({ cls, label, big, svc, meta, hint, rows });
+  react(p, nowMs, fresh ? first : null, '', p ? nextAfter(p) : null);
+}
+
+// With destinations: the big countdown is the next bus you can catch to any of them; the
+// side rows show, per destination, the bus that gets you there soonest (a stop further
+// away can win over a slow loop).
+function renderTrips(now) {
+  const nowMs = now.getTime();
+  const lm = leaveMode(now);
+  const r = ensureReach();
+  const fresh = !!r && bus.fetchedAt > 0 && nowMs - bus.fetchedAt < 10 * 60000;
+  const trips = S.trips;
+  const cands = [];
+  if (fresh) {
+    for (const o of origins()) {
+      const here = r[o.code] || {};
+      for (const s of bus.byStop[o.code] || []) {
+        const dests = here[s.no];
+        if (!dests) continue;
+        for (const a of s.arrivals) if (a.t - nowMs > -30000) cands.push({ ...a, no: s.no, stop: o, dests });
+      }
+    }
+  }
+  const canMake = (c) => (c.t - nowMs) / 60000 >= c.stop.walk - 0.25;
+  const leaveOf = (c) => (c.t - nowMs) / 60000 - c.stop.walk - S.buffer;
+  const destOf = (c) => {
+    let best = -1;
+    for (const ti of Object.keys(c.dests)) if (best < 0 || c.dests[ti] < c.dests[best]) best = +ti;
+    return trips[best] ? trips[best].name : '';
+  };
+  const ok = cands.filter(canMake).sort((a, b) => leaveOf(a) - leaveOf(b));
+  const next = ok[0] || null;
+  const leave = next ? leaveOf(next) : 0;
+  const p = lm && next ? { ...next, leave, destName: destOf(next), state: leave > 5 ? 'calm' : leave > 1.5 ? 'ready' : 'go' } : null;
+  currentPlan = p;
+  const modeNote = nowMs < tripUntil ? `Trip mode · ${Math.ceil((tripUntil - nowMs) / 60000)} min left · tap to stop`
+    : inCommute(now) ? `Commute alerts until ${fmtHM(S.commuteEnd)}` : 'Tap to plan a trip';
+
+  let cls = lm ? 'calm' : 'quiet', label = lm ? 'Leave in' : 'Next bus', big = '–', svc = '', meta = '', hint = modeNote;
+  if (!fresh) {
+    meta = !r ? 'Loading bus routes…' : bus.error ? 'Can’t reach bus data, retrying' : 'Loading arrivals…';
+    hint = '';
+  } else if (!next) {
+    meta = 'No buses to your places right now';
+  } else {
+    const m = etaMin(next.t, nowMs), dest = esc(destOf(next));
+    const when = m <= 0 ? 'arriving now' : `in ${m} min`;
+    if (p) {
+      cls = p.state;
+      if (p.state === 'go') { label = 'Leave'; big = 'Now'; }
+      else if (leave >= 60) { label = 'Leave at'; big = fmtTime(nowMs + leave * 60000); }
+      else big = `${Math.floor(leave)} min`;
+      svc = `<span class="no">${esc(next.no)}</span><span>to <b>${dest}</b> · ${when}</span>`;
+    } else {
+      big = `${next.live ? '' : '~'}${m <= 0 ? 'Arr' : `${m} min`}`;
+      svc = `<span class="no">${esc(next.no)}</span><span>to <b>${dest}</b></span>`;
+    }
+    meta = `from ${next.stop.name || next.stop.code} · ${next.stop.walk} min walk${next.live ? '' : ' · timetable time'}`;
   }
 
-  // The card buddy reacts to the countdown.
+  let rows = '';
+  if (fresh) {
+    rows = trips.map((t, ti) => {
+      let best = null, score = Infinity;
+      for (const c of cands) {
+        if (!(ti in c.dests) || !canMake(c)) continue;
+        const sc = c.t + c.dests[ti] * MIN_PER_STOP * 60000;
+        if (sc < score) { score = sc; best = c; }
+      }
+      if (!best) return `<div class="card row trip none" data-k="trip:${ti}"><span class="no">–</span><span class="dest"><b>${esc(t.name)}</b><small>no bus soon</small></span></div>`;
+      const m = etaMin(best.t, nowMs), lv = Math.floor(leaveOf(best));
+      return `<div class="card row trip" data-k="trip:${ti}"><span class="no">${esc(best.no)}</span>`
+        + `<span class="dest"><b>${esc(t.name)}</b><small>from ${esc(best.stop.name || best.stop.code)}</small></span>`
+        + `<span class="when"><b>${best.live ? '' : '~'}${m <= 0 ? 'Arr' : `${m} min`}</b><small>${lv <= 0 ? 'go now' : `leave in ${lv}`}</small></span></div>`;
+    }).join('');
+  }
+
+  paintBus({ cls, label, big, svc, meta, hint, rows });
+  react(p, nowMs, fresh ? next : null, next ? destOf(next) : '', p ? ok[1] || null : null);
+}
+
+function paintBus(v) {
+  const key = [v.cls, S.stop, S.stopName, v.label, v.big, v.svc, v.meta, v.hint, v.rows].join('\u0001');
+  if (key === lastBusKey) return; // nothing changed: leave the DOM alone
+  lastBusKey = key;
+  $('bus-main').className = `card main ${v.cls}`;
+  $('bus-title').textContent = S.stop ? `Bus · ${S.stopName || `Stop ${S.stop}`}` : 'Bus';
+  $('main-label').textContent = v.label;
+  tickText($('main-big'), v.big);
+  $('main-big').classList.toggle('long', v.big.length > 6);
+  $('main-svc').innerHTML = v.svc;
+  $('main-meta').textContent = v.meta;
+  $('main-hint').textContent = v.hint;
+  $('side-rows').innerHTML = v.rows;
+  enterRows(false);
+}
+
+// The card buddy, the line under the clock and the takeover all follow the plan.
+function react(p, nowMs, first, dest, alt) {
   const mood = !p ? 'idle' : p.state === 'calm' ? 'happy' : p.state === 'ready' ? 'excited' : 'run';
   if (setMood('card', mood)) {
     if (mood === 'excited') say('card', 'Get ready!');
     else if (mood === 'run') say('card', 'Go go go!');
   }
-
-  renderClockLine(nowMs, fresh ? first : null);
-
-  if (p && p.state === 'go' && !isDismissed(p) && $('settings').hidden) showTakeover(p, nowMs);
+  renderClockLine(nowMs, first, dest);
+  if (p && p.state === 'go' && !isDismissed(p) && $('settings').hidden) showTakeover(p, nowMs, alt);
   else hideTakeover();
 }
 
@@ -461,12 +642,12 @@ function enterRows(all) {
 // The one line under the StandBy clock: next bus, weather, rain warning. The clock buddy
 // holds an umbrella when rain is coming, and now and then calls out the next bus.
 let nextChat = Date.now() + 90000;
-function renderClockLine(nowMs, first) {
+function renderClockLine(nowMs, first, dest = '') {
   const parts = [];
   if (!S.stop) parts.push('Press and hold anywhere to set up your bus stop');
   else if (first) {
     const m = etaMin(first.t, nowMs);
-    parts.push(`Bus ${esc(first.no)} ${m <= 0 ? 'arriving' : `in ${m} min`}`);
+    parts.push(`Bus ${esc(first.no)}${dest ? ` to ${esc(dest)}` : ''} ${m <= 0 ? 'arriving' : `in ${m} min`}`);
   }
   let rain = false;
   if (wx && wx.current) {
@@ -482,21 +663,21 @@ function renderClockLine(nowMs, first) {
   if (first && page === 'clock' && nowMs > nextChat) {
     nextChat = nowMs + 4 * 60000;
     const m = etaMin(first.t, nowMs);
-    say('clock', m <= 0 ? `Bus ${first.no} is here!` : `Bus ${first.no} in ${m} min!`);
+    say('clock', m <= 0 ? `Bus ${first.no} is here!` : `Bus ${first.no} in ${m} min${dest ? ` to ${dest}` : ''}!`);
   }
 }
 
 function isDismissed(p) {
   return !!dismissed && dismissed.no === p.no && Math.abs(dismissed.t - p.t) < 3 * 60000;
 }
-function showTakeover(p, nowMs) {
+function showTakeover(p, nowMs, alt) {
   const m = etaMin(p.t, nowMs);
   const load = LOAD[p.load];
-  const n = nextAfter(p);
-  const where = S.stopName || 'your stop';
-  $('to-walk').textContent = S.walk ? `${S.walk} min walk to ${where}` : where;
-  $('to-detail').textContent = `Bus ${p.no} ${m <= 0 ? 'is arriving' : `in ${m} min`}${load ? ` · ${load}` : ''}`;
-  $('to-next').textContent = n ? `Miss it? Next is ${n.no} in ${Math.max(1, etaMin(n.t, nowMs))} min` : '';
+  const st = p.stop || { name: S.stopName, walk: S.walk };
+  const where = st.name || 'your stop';
+  $('to-walk').textContent = st.walk ? `${st.walk} min walk to ${where}` : where;
+  $('to-detail').textContent = `Bus ${p.no}${p.destName ? ` to ${p.destName}` : ''} ${m <= 0 ? 'is arriving' : `in ${m} min`}${load ? ` · ${load}` : ''}`;
+  $('to-next').textContent = alt ? `Miss it? Next is ${alt.no} in ${Math.max(1, etaMin(alt.t, nowMs))} min` : '';
   $('takeover').hidden = false;
 }
 function hideTakeover() { $('takeover').hidden = true; }
@@ -708,11 +889,11 @@ function renderStatus() {
   const age = Date.now() - bus.fetchedAt;
   const canLock = 'wakeLock' in navigator;
   let level = 'ok';
-  if (S.stop && bus.error && (!bus.fetchedAt || age > 2 * 60000)) level = 'bad';
+  if (S.stop && bus.error && bus.error !== 'partial' && (!bus.fetchedAt || age > 2 * 60000)) level = 'bad';
   else if (!wakeLock || (S.stop && bus.fetchedAt && age > 2 * 60000)) level = 'warn';
   const parts = [];
   if (bus.fetchedAt) parts.push(`bus data from ${fmtTime(bus.fetchedAt)}`);
-  if (S.stop && bus.error) parts.push('bus data unreachable');
+  if (S.stop && bus.error) parts.push(bus.error === 'partial' ? 'some stops unreachable' : 'bus data unreachable');
   parts.push(!canLock ? 'screen can sleep here: turn on Stay awake in Developer options' : wakeLock ? 'screen kept on' : 'screen may sleep');
   const text = parts.join(' · ');
   const dot = $('status-dot');
@@ -769,6 +950,7 @@ function openSettings() {
   $('f-version').textContent = `Deskbuddy ${VERSION}`;
   renderStatus();
   renderPicked();
+  renderTripsBox();
   loadChips();
   hideTakeover();
   $('settings').hidden = false;
@@ -787,6 +969,14 @@ function renderPicked() {
   el.className = 'picked';
   el.innerHTML = `<span class="r-name">${esc(draft.stopName || `Stop ${draft.stop}`)}</span>`
     + `<span class="r-meta">${draft.stopRoad ? `${esc(draft.stopRoad)} · ` : ''}${esc(draft.stop)}</span>`;
+}
+
+// Destinations are set by the one-time setup link; here you can see them and remove them.
+function renderTripsBox() {
+  $('f-trips-box').hidden = !draft.trips.length;
+  $('f-trips').textContent = draft.trips.map((t) => t.name).join(' · ');
+  const watched = [{ name: draft.stopName || draft.stop, walk: draft.walk }, ...draft.homeStops];
+  $('f-home').textContent = watched.map((h) => `${h.name || h.code} (${h.walk} min)`).join(', ');
 }
 
 function renderResults(list, empty = '') {
@@ -855,10 +1045,12 @@ function metres(lat1, lng1, lat2, lng2) {
 const fmtDist = (m) => (m < 1000 ? `${m} m` : `${(m / 1000).toFixed(1)} km`);
 
 function pickStop(st) {
-  Object.assign(draft, { stop: st.code, stopName: st.name || '', stopRoad: st.road || '', lat: st.lat ?? null, lng: st.lng ?? null, services: [] });
+  // A new main stop means new neighbours; they're found again on save if you have destinations.
+  Object.assign(draft, { stop: st.code, stopName: st.name || '', stopRoad: st.road || '', lat: st.lat ?? null, lng: st.lng ?? null, services: [], homeStops: [] });
   $('f-q').value = '';
   renderResults([]);
   renderPicked();
+  renderTripsBox();
   loadChips();
 }
 
@@ -909,7 +1101,9 @@ function onSave(e) {
   };
   saveSettings();
   closeSettings();
-  if (stopChanged) { bus = { services: [], fetchedAt: 0, error: '' }; wxLastTry = 0; }
+  if (stopChanged) { bus = { services: [], byStop: {}, fetchedAt: 0, error: '' }; wxLastTry = 0; }
+  reachKey = '';
+  resolveStopDetails();
   busLastTry = 0;
   dismissed = null;
   invalidate();
@@ -939,6 +1133,7 @@ function tick() {
   if (!night) {
     const want = choosePage(now);
     if (want !== page) showPage(want, 1);
+    maybeLoadRoutes();
     renderBus(now);
     maybeFetchBus(now);
     maybeFetchWeather(now);
@@ -983,6 +1178,12 @@ function bindUI() {
     if (b && draft) pickStop(results[+b.dataset.i]);
   });
   $('f-svcs').addEventListener('click', toggleChip);
+  $('f-trips-clear').addEventListener('click', () => {
+    if (!draft) return;
+    draft.trips = [];
+    draft.homeStops = [];
+    renderTripsBox();
+  });
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && !$('settings').hidden) closeSettings();
@@ -1003,8 +1204,18 @@ function bindUI() {
 window.deskbuddy = {
   get settings() { return S; },
   inject(json) {
-    bus = { services: normalizeServices(json && json.services), fetchedAt: Date.now(), error: '' };
+    const services = normalizeServices(json && json.services);
+    bus = { services, byStop: { [S.stop]: services }, fetchedAt: Date.now(), error: '' };
     injectedUntil = busLastTry = Date.now() + 10 * 60000; // keep live polls from overwriting it for a while
+    invalidate();
+    tick();
+  },
+  // Fake arrivals for several stops at once: deskbuddy.injectStops({ '12345': { services: [...] }, ... })
+  injectStops(map) {
+    const byStop = {};
+    for (const [code, json] of Object.entries(map || {})) byStop[code] = normalizeServices(json && json.services);
+    bus = { services: byStop[S.stop] || [], byStop, fetchedAt: Date.now(), error: '' };
+    injectedUntil = busLastTry = Date.now() + 10 * 60000;
     invalidate();
     tick();
   },

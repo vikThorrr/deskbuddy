@@ -85,6 +85,13 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .pill.standing { background: var(--card2); color: var(--sub); }
 .pill.crowded { background: rgba(255, 159, 10, .16); color: var(--amber); }
 .side-note { padding: 24px 30px; font-size: 34px; color: var(--muted); }
+/* Destination rows: where to, from which stop, when, and when to leave */
+.row.trip .dest { flex: 1; min-width: 0; display: grid; gap: 4px; }
+.row.trip .dest b { font-size: 38px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.row.trip .dest small, .row.trip .when small { font-size: 30px; color: var(--muted); white-space: nowrap; }
+.row.trip .when { flex: none; display: grid; gap: 4px; text-align: right; }
+.row.trip .when b { font-size: 42px; font-weight: 700; }
+.row.trip.none .no, .row.trip.none .dest small { color: var(--muted); }
 .wx-row { margin-top: auto; display: flex; align-items: center; gap: 22px; padding: 26px 30px; font-size: 34px; line-height: 1.3; color: var(--sub); }
 .wx-row.rain { color: var(--amber); }
 .wx-icon { flex: none; }
@@ -187,6 +194,7 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .r-name { font-size: 15px; font-weight: 600; color: var(--text); }
 .r-meta { font-size: 13px; color: var(--muted); }
 .picked .r-meta { color: var(--sub); }
+.trips-list { font-size: 15px; font-weight: 600; color: var(--text); margin-bottom: 4px; }
 .chips { display: flex; flex-wrap: wrap; gap: 8px; }
 .chip { min-width: 56px; height: 48px; padding: 0 16px; font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; border-radius: 24px; background: var(--card); border: 1px solid var(--card2); transition: background-color var(--t-fast) ease, color var(--t-fast) ease, transform var(--t-mid) var(--spring); }
 .chip:active { transform: scale(.94); }

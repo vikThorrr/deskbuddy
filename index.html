@@ -9,7 +9,7 @@
 <title>Deskbuddy</title>
 <link rel="manifest" href="manifest.json">
 <link rel="icon" type="image/png" href="icon-192.png">
-<link rel="stylesheet" href="style.css?v=3">
+<link rel="stylesheet" href="style.css?v=4">
 </head>
 <body>
 <div id="viewport" class="viewport">
@@ -87,6 +87,13 @@
       <div id="f-picked"></div>
     </fieldset>
 
+    <fieldset id="f-trips-box" hidden>
+      <legend>Destinations</legend>
+      <p id="f-trips" class="trips-list"></p>
+      <p class="hint">Watching: <span id="f-home"></span>. Set by your setup link.</p>
+      <button id="f-trips-clear" class="btn" type="button">Remove destinations</button>
+    </fieldset>
+
     <fieldset>
       <legend>Services to show</legend>
       <div id="f-svcs" class="chips"></div>
@@ -128,6 +135,6 @@
   </form>
 </div>
 
-<script src="app.js?v=3"></script>
+<script src="app.js?v=4"></script>
 </body>
 </html>
