@@ -5,7 +5,7 @@
 // The dashboard is drawn on a fixed 1920×1080 stage (the size the mockups use) and
 // scaled to fit the screen, so it always runs sideways and fills a 16:9 display.
 
-const VERSION = '0.4.0';
+const VERSION = '0.4.1';
 const SETTINGS_KEY = 'deskbuddy.settings'; // never rename: the phone would lose its setup
 const DEFAULTS = {
   stop: '', stopName: '', stopRoad: '', lat: null, lng: null,
@@ -541,15 +541,22 @@ function renderTrips(now) {
   }
   const canMake = (c) => (c.t - nowMs) / 60000 >= c.stop.walk - 0.25;
   const leaveOf = (c) => (c.t - nowMs) / 60000 - c.stop.walk - S.buffer;
-  const destOf = (c) => {
-    let best = -1;
-    for (const ti of Object.keys(c.dests)) if (best < 0 || c.dests[ti] < c.dests[best]) best = +ti;
-    return trips[best] ? trips[best].name : '';
-  };
-  const ok = cands.filter(canMake).sort((a, b) => leaveOf(a) - leaveOf(b));
-  const next = ok[0] || null;
+  // Each destination's best bus is the one that gets you there soonest, so a direct bus from a
+  // stop further away beats a slow loop from the nearest one. The big countdown is whichever of
+  // those you have to leave for first, so it always matches one of the rows.
+  const best = trips.map((t, ti) => {
+    let pick = null, score = Infinity;
+    for (const c of cands) {
+      if (!(ti in c.dests) || !canMake(c)) continue;
+      const sc = c.t + c.dests[ti] * MIN_PER_STOP * 60000;
+      if (sc < score) { score = sc; pick = c; }
+    }
+    return pick && { ...pick, destName: t.name };
+  });
+  const picks = best.filter(Boolean).sort((a, b) => leaveOf(a) - leaveOf(b));
+  const next = picks[0] || null;
   const leave = next ? leaveOf(next) : 0;
-  const p = lm && next ? { ...next, leave, destName: destOf(next), state: leave > 5 ? 'calm' : leave > 1.5 ? 'ready' : 'go' } : null;
+  const p = lm && next ? { ...next, leave, state: leave > 5 ? 'calm' : leave > 1.5 ? 'ready' : 'go' } : null;
   currentPlan = p;
   const modeNote = nowMs < tripUntil ? `Trip mode · ${Math.ceil((tripUntil - nowMs) / 60000)} min left · tap to stop`
     : inCommute(now) ? `Commute alerts until ${fmtHM(S.commuteEnd)}` : 'Tap to plan a trip';
@@ -561,7 +568,7 @@ function renderTrips(now) {
   } else if (!next) {
     meta = 'No buses to your places right now';
   } else {
-    const m = etaMin(next.t, nowMs), dest = esc(destOf(next));
+    const m = etaMin(next.t, nowMs), dest = esc(next.destName);
     const when = m <= 0 ? 'arriving now' : `in ${m} min`;
     if (p) {
       cls = p.state;
@@ -579,22 +586,17 @@ function renderTrips(now) {
   let rows = '';
   if (fresh) {
     rows = trips.map((t, ti) => {
-      let best = null, score = Infinity;
-      for (const c of cands) {
-        if (!(ti in c.dests) || !canMake(c)) continue;
-        const sc = c.t + c.dests[ti] * MIN_PER_STOP * 60000;
-        if (sc < score) { score = sc; best = c; }
-      }
-      if (!best) return `<div class="card row trip none" data-k="trip:${ti}"><span class="no">–</span><span class="dest"><b>${esc(t.name)}</b><small>no bus soon</small></span></div>`;
-      const m = etaMin(best.t, nowMs), lv = Math.floor(leaveOf(best));
-      return `<div class="card row trip" data-k="trip:${ti}"><span class="no">${esc(best.no)}</span>`
-        + `<span class="dest"><b>${esc(t.name)}</b><small>from ${esc(best.stop.name || best.stop.code)}</small></span>`
-        + `<span class="when"><b>${best.live ? '' : '~'}${m <= 0 ? 'Arr' : `${m} min`}</b><small>${lv <= 0 ? 'go now' : `leave in ${lv}`}</small></span></div>`;
+      const b = best[ti];
+      if (!b) return `<div class="card row trip none" data-k="trip:${ti}"><span class="no">–</span><span class="dest"><b>${esc(t.name)}</b><small>no bus soon</small></span></div>`;
+      const m = etaMin(b.t, nowMs), lv = Math.floor(leaveOf(b));
+      return `<div class="card row trip" data-k="trip:${ti}"><span class="no">${esc(b.no)}</span>`
+        + `<span class="dest"><b>${esc(t.name)}</b><small>from ${esc(b.stop.name || b.stop.code)}</small></span>`
+        + `<span class="when"><b>${b.live ? '' : '~'}${m <= 0 ? 'Arr' : `${m} min`}</b><small>${lv <= 0 ? 'go now' : `leave in ${lv}`}</small></span></div>`;
     }).join('');
   }
 
   paintBus({ cls, label, big, svc, meta, hint, rows });
-  react(p, nowMs, fresh ? next : null, next ? destOf(next) : '', p ? ok[1] || null : null);
+  react(p, nowMs, fresh ? next : null, next ? next.destName : '', p ? picks[1] || null : null);
 }
 
 function paintBus(v) {
