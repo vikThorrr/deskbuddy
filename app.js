@@ -5,7 +5,7 @@
 // The dashboard is drawn on a fixed 1920×1080 stage (the size the mockups use) and
 // scaled to fit the screen, so it always runs sideways and fills a 16:9 display.
 
-const VERSION = '0.6.0';
+const VERSION = '0.7.0';
 const SETTINGS_KEY = 'deskbuddy.settings'; // never rename: the phone would lose its setup
 const DEFAULTS = {
   stop: '', stopName: '', stopRoad: '', lat: null, lng: null,
@@ -21,11 +21,14 @@ const DEFAULTS = {
   stocks: [], // tickers for the stocks page
   finnhubKey: '', // the user's own free Finnhub key; lives only in this device's storage
   sleepIdle: true, // OLED care: after a quiet minute the screen goes black (and the phone may switch it off)
+  wakeOn: 'tap', // in the app, what wakes the sleeping screen: 'tap' or 'bump' (the table), or 'shake' (the phone)
+  autoUpdate: true, // look for updates by itself: the dashboard reloads into new releases, the app offers its own
 };
 const STAGE_W = 1920, STAGE_H = 1080;
-const ALL_PAGES = ['clock', 'bus', 'stocks'];
-const pages = () => (stocksOn() ? ALL_PAGES : ['clock', 'bus']); // stocks joins once you add tickers
-const DWELL = { clock: 40000, bus: 20000, stocks: 20000 }; // how long each page stays up while rotating
+const ALL_PAGES = ['clock', 'bus', 'weather', 'stocks'];
+// The weather page joins once a forecast has loaded, the stocks page once you add tickers.
+const pages = () => ALL_PAGES.filter((p) => (p === 'weather' ? wxOn() : p === 'stocks' ? stocksOn() : true));
+const DWELL = { clock: 40000, bus: 20000, weather: 20000, stocks: 20000 }; // how long each page stays up while rotating
 const MANUAL_HOLD = 2 * 60000; // after you switch page yourself, rotation waits this long
 const SG_CENTER = { lat: 1.3521, lng: 103.8198 };
 const BUS_URL = 'https://arrivelah2.busrouter.sg/?id=';
@@ -68,6 +71,8 @@ function loadSettings() {
   if (!Array.isArray(s.stocks)) s.stocks = [];
   if (typeof s.finnhubKey !== 'string') s.finnhubKey = '';
   if (typeof s.sleepIdle !== 'boolean') s.sleepIdle = true;
+  if (!['tap', 'bump', 'shake'].includes(s.wakeOn)) s.wakeOn = 'tap';
+  if (typeof s.autoUpdate !== 'boolean') s.autoUpdate = true;
   return s;
 }
 function saveSettings() {
@@ -175,21 +180,22 @@ const BUDDY_SVG = '<svg class="bd-svg" viewBox="0 0 10 7" shape-rendering="crisp
   + '<g class="bd-eyes"><rect class="bd-eye" x="3" y="2" width="1" height="1"/><rect class="bd-eye" x="6" y="2" width="1" height="1"/></g></g>'
   + '<g class="bd-legs-a"><rect x="1" y="5" width="1" height="2"/><rect x="6" y="5" width="1" height="2"/></g>'
   + '<g class="bd-legs-b"><rect x="3" y="5" width="1" height="2"/><rect x="8" y="5" width="1" height="2"/></g></svg>';
-const UMBRELLA_SVG = '<svg viewBox="0 0 12 8" shape-rendering="crispEdges" aria-hidden="true">'
+// Held in a hand at the buddy's side: a long stick (column 6) with a hook, the canopy on top.
+const UMBRELLA_SVG = '<svg viewBox="0 0 12 13" shape-rendering="crispEdges" aria-hidden="true">'
   + '<g fill="#0A84FF"><rect x="3" y="0" width="6" height="1"/><rect x="1" y="1" width="10" height="1"/><rect x="0" y="2" width="12" height="1"/>'
   + '<rect x="0" y="3" width="2" height="1"/><rect x="5" y="3" width="2" height="1"/><rect x="10" y="3" width="2" height="1"/></g>'
-  + '<g fill="#C4C4C4"><rect x="6" y="3" width="1" height="4"/><rect x="5" y="7" width="1" height="1"/></g></svg>';
+  + '<g fill="#C4C4C4"><rect x="6" y="4" width="1" height="9"/><rect x="7" y="12" width="1" height="1"/><rect x="8" y="11" width="1" height="1"/></g></svg>';
 
 // Moods: idle, happy (hops now and then), excited (bouncing), run, rain (umbrella), sleep (zzz).
 const buddies = {};
 function addBuddy(name, container, { mood = 'idle', page: home = null, wander = false, walking = false } = {}) {
   container.insertAdjacentHTML('beforeend', `<div class="buddy${walking ? ' walking' : ''}" data-mood="${mood}" aria-hidden="true">`
     + '<div class="bd-say"></div>'
-    + `<div class="bd-umbrella">${UMBRELLA_SVG}</div>`
-    + `<div class="bd-hop"><div class="bd-breath"><div class="bd-flip">${BUDDY_SVG}</div></div></div>`
+    // The umbrella sits inside the body's layers, so it hops, breathes and turns with the buddy.
+    + `<div class="bd-hop"><div class="bd-breath"><div class="bd-flip"><div class="bd-umbrella">${UMBRELLA_SVG}</div>${BUDDY_SVG}</div></div></div>`
     + '<span class="bd-z">z</span><span class="bd-z">z</span><span class="bd-z">z</span></div>');
   buddies[name] = {
-    el: container.lastElementChild, container, mood, home, wander, x: 0,
+    name, el: container.lastElementChild, container, mood, home, wander, x: 0,
     walkTimer: 0, sayTimer: 0, nextMove: Date.now() + 4000 + Math.random() * 6000,
   };
 }
@@ -200,7 +206,7 @@ function setMood(name, mood) {
   b.el.dataset.mood = mood;
   return true;
 }
-function say(name, text, ms = 3200) {
+function say(name, text, ms = 10000) {
   const b = buddies[name];
   if (!b) return;
   const bubble = b.el.querySelector('.bd-say');
@@ -252,7 +258,7 @@ function wanderBuddies(nowMs) {
     if (!b.wander || b.home !== page || nowMs < b.nextMove) continue;
     b.nextMove = nowMs + 7000 + Math.random() * 9000;
     if (b.mood === 'run' || b.mood === 'excited') continue;
-    if (Math.random() < 0.25) { hopOnce(b === buddies.clock ? 'clock' : 'card'); continue; }
+    if (Math.random() < 0.25) { hopOnce(b.name); continue; }
     placeBuddy(b, Math.random() * b.container.clientWidth, true);
   }
 }
@@ -717,13 +723,17 @@ let wx = null, wxBusy = false, wxLastTry = 0;
 
 async function fetchWeather() {
   const lat = S.lat ?? SG_CENTER.lat, lng = S.lng ?? SG_CENTER.lng;
-  const url = `${WEATHER_URL}?latitude=${lat}&longitude=${lng}&current=temperature_2m,weather_code,is_day`
-    + '&hourly=precipitation_probability&forecast_days=2&timezone=auto';
+  const url = `${WEATHER_URL}?latitude=${lat}&longitude=${lng}`
+    + '&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,is_day'
+    + '&hourly=temperature_2m,precipitation_probability,weather_code,is_day'
+    + '&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max'
+    + '&forecast_days=7&timezone=auto';
   try {
     const j = await fetchJSON(url);
     if (j && j.current) wx = j;
   } catch { /* keep showing the last forecast */ }
   renderWeather(new Date());
+  renderDots(); // the weather page joins the rotation once there's a forecast
 }
 
 function maybeFetchWeather(now) {
@@ -755,9 +765,11 @@ const ICONS = {
   rain: '<path d="M20 16.6A5 5 0 0 0 18 7h-1.3A8 8 0 1 0 4 15.3"/><path d="M8 13v8M12 15v8M16 13v8"/>',
   storm: '<path d="M19 16.9A5 5 0 0 0 18 7h-1.3a8 8 0 1 0-11.6 9"/><path d="M13 11l-4 6h6l-4 6"/>',
   fog: '<path d="M3 8h18M5 12h14M3 16h18M7 20h10"/>',
+  partly: '<circle cx="7" cy="7" r="2.75"/><path d="M7 1v1.6M1 7h1.6M2.8 2.8l1.1 1.1M11.2 2.8l-1.1 1.1M2.8 11.2l1.1-1.1M11.4 7H13"/>'
+    + '<path d="M9 20h9.5a3.5 3.5 0 0 0 0-7h-.6A5 5 0 0 0 9 14.5a2.75 2.75 0 0 0 0 5.5z"/>',
 };
 function wxIcon(code, isDay) {
-  const kind = code <= 1 ? (isDay ? 'sun' : 'moon') : code <= 3 ? 'cloud' : code <= 48 ? 'fog' : code >= 95 ? 'storm' : 'rain';
+  const kind = wxKind(code, isDay);
   return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${ICONS[kind]}</svg>`;
 }
 
@@ -785,6 +797,130 @@ function renderWeather(now) {
   $('wx-text').textContent = `${Math.round(c.temperature_2m)}° ${wxText(c.weather_code).toLowerCase()} · ${r.text}`;
   $('wx-row').classList.toggle('rain', r.rain);
   $('wx-row').hidden = false;
+  renderForecast(now);
+}
+
+/* ---------- weather page: now, the next 12 hours and the week ---------- */
+
+let lastForecastKey = '';
+function wxOn() {
+  return !!(wx && wx.current && wx.hourly && wx.daily && Array.isArray(wx.hourly.time) && Array.isArray(wx.daily.time));
+}
+function wxKind(code, isDay) {
+  if (code === 0) return isDay ? 'sun' : 'moon';
+  if (code <= 2) return isDay ? 'partly' : 'moon';
+  if (code === 3) return 'cloud';
+  if (code <= 48) return 'fog';
+  if (code >= 95) return 'storm';
+  return 'rain';
+}
+const wxGlyph = (code, isDay) => `<span class="ic ic-${wxKind(code, isDay)}" aria-hidden="true">${wxIcon(code, isDay)}</span>`;
+// "3pm" with a small "pm" (or "15" on a 24-hour clock), so twelve hours fit across the card.
+function hourLabel(ms) {
+  const h = new Date(ms).getHours();
+  return S.h12 ? `${h % 12 || 12}<small>${h < 12 ? 'am' : 'pm'}</small>` : pad(h);
+}
+
+// The big "now" picture, in slow small loops: the sun's rays turn, clouds drift, rain falls,
+// lightning flickers, the moon rocks and stars twinkle, fog rolls. Paused whenever the page is
+// off screen, and still with reduced motion.
+const CLOUD_D = 'M30 74h46a14 14 0 0 0 1-28 20 20 0 0 0-38-5 13 13 0 0 0-9 33z';
+// A soft palette: warm yellow sun with a faint halo, pale clouds, cyan rain.
+const SUN = '#FFD60A', PALE = '#F2F2F7', DROP = '#64D2FF';
+function sunG(cx, cy, r) {
+  const rays = Array.from({ length: 8 }, (_, i) => {
+    const a = (i * Math.PI) / 4, c = Math.cos(a), s = Math.sin(a);
+    const p = (d) => `${(cx + c * d).toFixed(1)} ${(cy + s * d).toFixed(1)}`;
+    return `M${p(r + 7)}L${p(r + 15)}`;
+  }).join('');
+  const o = `style="transform-origin:${cx}px ${cy}px"`;
+  return `<circle cx="${cx}" cy="${cy}" r="${r + 20}" fill="${SUN}" opacity=".1"/>`
+    + `<path class="sc-rays" ${o} d="${rays}" stroke="${SUN}" stroke-width="4" stroke-linecap="round"/>`
+    + `<circle class="sc-core" ${o} cx="${cx}" cy="${cy}" r="${r}" fill="${SUN}"/>`;
+}
+const cloudG = (cls, dx, dy, s, fill) => `<g class="sc-cloud ${cls}"><path d="${CLOUD_D}" transform="translate(${dx} ${dy}) scale(${s})" fill="${fill}"/></g>`;
+const dropsG = (xs, y) => `<g stroke="${DROP}" stroke-width="3.5" stroke-linecap="round">${xs
+  .map((x) => `<path class="sc-drop" d="M${x} ${y}l-4 10"/>`).join('')}</g>`;
+function sceneSvg(kind) {
+  let body;
+  if (kind === 'sun') body = sunG(60, 50, 18);
+  else if (kind === 'partly') body = sunG(42, 36, 12) + cloudG('a', 16, 18, 0.95, '#E5E5EA');
+  else if (kind === 'moon') {
+    body = `<circle cx="58" cy="49" r="34" fill="${PALE}" opacity=".05"/>`
+      + '<g class="sc-moon" style="transform-origin:58px 49px"><path transform="translate(30 20) scale(2.4)" '
+      + `d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z" fill="${PALE}"/></g><g fill="${PALE}">`
+      + [[98, 18, 2.6], [106, 48, 2], [90, 78, 1.6]].map(([x, y, r]) => `<circle class="sc-star" cx="${x}" cy="${y}" r="${r}"/>`).join('') + '</g>';
+  } else if (kind === 'cloud') body = cloudG('b', -8, 4, 0.85, '#636366') + cloudG('a', 16, 18, 0.95, '#D1D1D6');
+  else if (kind === 'fog') {
+    body = '<g stroke="#AEAEB2" stroke-width="5" stroke-linecap="round">'
+      + [[22, 40, 96], [12, 58, 84], [26, 76, 100]].map(([a, y, b]) => `<path class="sc-fog" d="M${a} ${y}H${b}"/>`).join('') + '</g>';
+  } else if (kind === 'storm') {
+    body = cloudG('a', 6, -6, 1, '#8E8E93') + dropsG([36, 46, 80, 90], 74)
+      + `<path class="sc-bolt" d="M62 62l-10 16h9l-5 14 15-20h-9l6-10z" fill="${SUN}"/>`;
+  } else body = cloudG('a', 6, -6, 1, '#AEAEB2') + dropsG([38, 52, 66, 80], 74);
+  return `<svg viewBox="0 0 120 100" aria-hidden="true">${body}</svg>`;
+}
+
+function renderForecast(now) {
+  if (!wxOn()) return;
+  const nowMs = now.getTime(), h = wx.hourly, d = wx.daily, c = wx.current;
+  const today = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  const i0 = h.time.findIndex((t) => Date.parse(t) + 3600000 > nowMs); // this hour
+  const d0 = d.time.findIndex((t) => t >= today);
+  if (i0 < 0 || d0 < 0) return;
+  const pct = (p) => (p >= 30 ? `${p}%` : ''); // only chances of rain worth noticing
+  const hours = h.time.slice(i0, i0 + 12).map((t, n) => {
+    const i = i0 + n, p = (h.precipitation_probability || [])[i] ?? 0;
+    return `<div class="hr${n ? '' : ' now'}"><span class="hr-t">${n ? hourLabel(Date.parse(t)) : 'Now'}</span>`
+      + wxGlyph(h.weather_code[i], h.is_day ? h.is_day[i] : 1)
+      + `<span class="hr-v num">${Math.round(h.temperature_2m[i])}°</span>`
+      + `<span class="hr-p num">${pct(p)}</span></div>`;
+  }).join('');
+  // The week: each day's low-to-high bar on one shared scale, with a dot for now on today's.
+  const idx = d.time.slice(d0, d0 + 7).map((_, n) => d0 + n);
+  const lo = Math.min(...idx.map((i) => d.temperature_2m_min[i]));
+  const hi = Math.max(...idx.map((i) => d.temperature_2m_max[i]));
+  const at = (t) => Math.max(0, Math.min(100, ((t - lo) / (hi - lo || 1)) * 100));
+  const days = idx.map((i) => {
+    const day = d.time[i], tmin = d.temperature_2m_min[i], tmax = d.temperature_2m_max[i];
+    const p = (d.precipitation_probability_max || [])[i] ?? 0;
+    const isToday = day === today;
+    const dot = isToday && c.temperature_2m >= tmin && c.temperature_2m <= tmax ? `<b style="left:${at(c.temperature_2m).toFixed(1)}%"></b>` : '';
+    // One cool-to-warm gradient spans the whole scale; each bar shows its own slice of it.
+    const l = at(tmin), w = Math.max(1, at(tmax) - l);
+    const slice = `left:${l.toFixed(1)}%;width:${w.toFixed(1)}%;background-size:${(10000 / w).toFixed(0)}% 100%;`
+      + `background-position:${(w < 100 ? (l / (100 - w)) * 100 : 0).toFixed(1)}% 0`;
+    return `<div class="dy"><span class="dy-n">${isToday ? 'Today' : DAYS[new Date(`${day}T12:00:00`).getDay()].slice(0, 3)}</span>`
+      + wxGlyph(d.weather_code[i], 1)
+      + `<span class="dy-p num">${pct(p)}</span>`
+      + `<span class="dy-lo num">${Math.round(tmin)}°</span>`
+      + `<span class="dy-bar"><i style="${slice}"></i>${dot}</span>`
+      + `<span class="dy-hi num">${Math.round(tmax)}°</span></div>`;
+  }).join('');
+  const kind = wxKind(c.weather_code, c.is_day);
+  const r = rainOutlook(now);
+  const feels = [c.apparent_temperature != null ? `Feels like ${Math.round(c.apparent_temperature)}°` : '',
+    c.relative_humidity_2m != null ? `${Math.round(c.relative_humidity_2m)}% humidity` : ''].filter(Boolean).join(' · ');
+  const outlook = r.rain ? r.short : r.text;
+  const place = S.stopRoad || S.stopName || 'Singapore';
+  // The "now" card wears a quiet sky for the conditions.
+  const sky = kind === 'storm' || kind === 'rain' ? kind : !c.is_day ? 'night' : kind === 'cloud' || kind === 'fog' ? 'cloud' : 'day';
+  const key = [kind, sky, Math.round(c.temperature_2m), c.weather_code, feels, outlook, hours, days, place].join('|');
+  if (key === lastForecastKey) return;
+  lastForecastKey = key;
+  $('wx-main').className = `card wx-main sky-${sky}`;
+  const scene = $('wx-scene');
+  if (scene.dataset.kind !== kind) { scene.innerHTML = sceneSvg(kind); scene.dataset.kind = kind; }
+  tickText($('wx-now-t'), `${Math.round(c.temperature_2m)}°`);
+  $('wx-now-c').textContent = wxText(c.weather_code);
+  $('wx-now-x').textContent = feels;
+  $('wx-now-r').textContent = outlook ? outlook.charAt(0).toUpperCase() + outlook.slice(1) : '';
+  $('wx-now-r').classList.toggle('rain', r.rain);
+  $('wx-hours').innerHTML = hours;
+  $('wx-days').innerHTML = days;
+  $('wx-place').textContent = place;
+  // The buddy dresses for it: umbrella when rain's about, a happy hop when it's fine.
+  setMood('weather', r.rain ? 'rain' : kind === 'sun' || kind === 'partly' ? 'happy' : 'idle');
 }
 
 /* ---------- stage, pages and gestures ---------- */
@@ -814,6 +950,7 @@ function showPage(p, dir = 1) {
   }
   if (p === 'bus') enterRows(true);
   if (p === 'stocks') { lastStocksKey = ''; renderStocks(); }
+  if (p === 'weather') { lastForecastKey = ''; renderForecast(new Date()); }
 }
 function choosePage(now) {
   if (S.stop && leaveMode(now)) return 'bus'; // commute or trip: keep the countdown up
@@ -943,20 +1080,86 @@ function renderClock(now) {
   $('night-time').textContent = c.hm;
 }
 
-// A kiosk never gets reopened, so look for a new deploy (a new ?v= on app.js) and reload into it.
-let lastVersionCheck = Date.now();
+// A kiosk never gets reopened, so with automatic updates on, look for a new release (a new ?v=
+// on app.js) every 10 minutes and reload into it (not while Setup is open).
+let lastVersionCheck = Date.now(), lastAppNudge = 0;
 async function maybeCheckVersion() {
-  if (!SCRIPT_V || Date.now() - lastVersionCheck < 10 * 60000) return;
+  if (!S.autoUpdate || !SCRIPT_V || Date.now() - lastVersionCheck < 10 * 60000) return;
   lastVersionCheck = Date.now();
   try {
     const r = await fetch(`./?vcheck=${Date.now()}`, { cache: 'no-store' });
     const m = /app\.js\?v=([\w.-]+)/.exec(await r.text());
-    if (m && m[1] !== SCRIPT_V) location.reload();
+    if (m && m[1] !== SCRIPT_V && $('settings').hidden) { location.reload(); return; }
   } catch { /* offline: try again later */ }
+  // App 1.1 and later offer their own updates. App 1.0 doesn't look while it's open, so the
+  // buddy mentions a new one now and then (Setup → Updates installs it).
+  if (IN_APP && !hasApp('setAutoUpdate') && Date.now() - lastAppNudge > 6 * 3600000) {
+    lastAppNudge = Date.now();
+    const a = await fetchJSON(`app/version.json?t=${Date.now()}`).catch(() => null);
+    if (a && isNewer(a.versionName, APP_VERSION)) say(page === 'bus' ? 'card' : page === 'weather' ? 'weather' : 'clock', `App ${a.versionName} is out!`);
+  }
 }
 
 function registerSW() {
   if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+}
+
+/* ---------- updates ---------- */
+
+// The dashboard (this page) and the app around it (the APK) update separately. With "Check for
+// updates: Automatically", the dashboard reloads into a new release by itself (maybeCheckVersion)
+// and the app offers its own updates. Setup → Updates shows what's installed, checks online and
+// lists what's out. App 1.0 keeps links to this site inside the app, so downloads go via GitHub,
+// which opens in the browser and serves the same file.
+const APK_VIA_GITHUB = 'https://github.com/vikThorrr/deskbuddy/raw/main/app/deskbuddy.apk';
+const upd = { busy: false, checkedAt: 0, error: false, web: null, app: null }; // web: a newer release, if any
+function isNewer(a, b) { // "1.10" is newer than "1.9"
+  const pa = String(a).split('.').map(Number), pb = String(b).split('.').map(Number);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] || 0) - (pb[i] || 0);
+    if (d) return d > 0;
+  }
+  return false;
+}
+async function checkForUpdates() {
+  if (upd.busy) return;
+  upd.busy = true;
+  renderUpdates();
+  try {
+    const page = await (await fetch(`./?vcheck=${Date.now()}`, { cache: 'no-store' })).text();
+    const m = /app\.js\?v=([\w.-]+)/.exec(page);
+    upd.web = null;
+    if (m && SCRIPT_V && m[1] !== SCRIPT_V) {
+      const js = await (await fetch(`app.js?v=${m[1]}`, { cache: 'no-store' })).text();
+      upd.web = { v: m[1], version: (/const VERSION = '([^']+)'/.exec(js) || [])[1] || 'A new version' };
+    }
+    upd.app = await fetchJSON(`app/version.json?t=${Date.now()}`).catch(() => null);
+    upd.checkedAt = Date.now();
+    upd.error = false;
+  } catch {
+    upd.error = true;
+  }
+  upd.busy = false;
+  renderUpdates();
+}
+function renderUpdates() {
+  const done = !!upd.checkedAt && !upd.busy;
+  const state = (cls, html) => `<div class="upd-state ${cls}">${html}</div>`;
+  const pending = upd.busy ? state('', 'Checking…') : upd.error ? state('', 'Couldn’t check. Online?') : '';
+  const web = pending || (!done ? '' : upd.web
+    ? state('new', `${esc(upd.web.version)} is out <button class="btn primary" type="button" data-act="reload">Update now</button>`)
+    : state('ok', 'Up to date'));
+  const a = upd.app, appNew = !!a && (!IN_APP || isNewer(a.versionName, APP_VERSION));
+  const get = a ? `<a class="btn${IN_APP ? ' primary' : ''}" href="${APK_VIA_GITHUB}" rel="noopener">${IN_APP ? 'Install' : 'Download'} ${esc(a.versionName)}</a>` : '';
+  const app = pending || (!done ? '' : !a ? state('', 'Couldn’t check') : !appNew ? state('ok', 'Up to date')
+    : state('new', `${IN_APP ? `${esc(a.versionName)} is out ` : ''}${get}`));
+  const notes = done && IN_APP && appNew && a.notes ? `<p class="upd-notes">What’s new: ${esc(a.notes)}</p>` : '';
+  $('f-upd-rows').innerHTML = `<div class="upd-row"><div class="upd-main"><span class="upd-name">Dashboard</span>`
+    + `<span class="upd-ver">${esc(VERSION)}</span></div>${web}</div>`
+    + `<div class="upd-row"><div class="upd-main"><span class="upd-name">${IN_APP ? 'App' : 'Android app'}</span>`
+    + `<span class="upd-ver">${IN_APP ? esc(APP_VERSION) : 'not on this device'}</span></div>${app}${notes}</div>`
+    + `<p class="upd-checked">${upd.checkedAt ? `Last checked ${fmtTime(upd.checkedAt)}` : 'Not checked yet'}</p>`;
+  $('f-upd').disabled = upd.busy;
 }
 
 /* ---------- setup sheet ---------- */
@@ -983,12 +1186,16 @@ function openSettings() {
   $('f-h12').value = draft.h12 ? '12' : '24';
   $('f-rotate').value = draft.rotate ? 'on' : 'off';
   $('f-sleep').value = draft.sleepIdle ? 'on' : 'off';
+  $('f-wake').value = draft.wakeOn;
+  $('f-wake-box').hidden = !IN_APP; // only the app can feel the table
   $('f-stocks').value = draft.stocks.join(', ');
   $('f-fhkey').value = draft.finnhubKey;
   for (const id of ['f-q', 'f-dq']) $(id).value = '';
   for (const id of ['f-results', 'f-dresults']) renderResults(id, []);
   for (const id of ['f-stop-err', 'f-dest-err', 'f-err']) setErr(id, '');
-  $('f-version').textContent = `Deskbuddy ${VERSION}${IN_APP ? ` · app ${APP_VERSION}` : ''}`;
+  $('f-auto').value = draft.autoUpdate ? 'on' : 'off';
+  renderUpdates();
+  if (!upd.busy && Date.now() - upd.checkedAt > 60000) checkForUpdates(); // show what's out
   renderStatus();
   renderStopsList();
   renderDestList();
@@ -1206,10 +1413,14 @@ function onSave(e) {
     nightStart: times[2], nightEnd: times[3], h12: $('f-h12').value === '12',
     rotate: $('f-rotate').value === 'on',
     sleepIdle: $('f-sleep').value === 'on',
+    wakeOn: $('f-wake').value,
+    autoUpdate: $('f-auto').value === 'on',
     stocks: parseTickers($('f-stocks').value),
     finnhubKey: $('f-fhkey').value.trim(),
   };
   saveSettings();
+  appCall('setWakeOn', S.wakeOn);
+  appCall('setAutoUpdate', S.autoUpdate);
   closeSettings();
   if (stopsChanged) { bus = { services: [], byStop: {}, fetchedAt: 0, error: '' }; wxLastTry = 0; }
   reachKey = '';
@@ -1235,6 +1446,8 @@ function bindSetup() {
   $('f-q').addEventListener('input', () => onSearch('f-q', 'f-results', 'f-stop-err'));
   $('f-dq').addEventListener('input', () => onSearch('f-dq', 'f-dresults', 'f-dest-err'));
   $('f-near').addEventListener('click', nearMe);
+  $('f-upd').addEventListener('click', checkForUpdates);
+  $('f-upd-rows').addEventListener('click', (e) => { if (e.target.closest('[data-act="reload"]')) location.reload(); });
   $('f-results').addEventListener('click', (e) => {
     const b = e.target.closest('.result');
     if (b && draft) addStop(searchLists['f-results'][+b.dataset.i]);
@@ -1466,8 +1679,9 @@ async function watchBattery() {
 // needs you: the "Leave now" alert, or the countdown during your commute or a trip.
 const IDLE_MS = 60000;
 let lastTouch = Date.now(), sleeping = false;
+const hasApp = (fn) => !!(window.DeskbuddyApp && typeof window.DeskbuddyApp[fn] === 'function');
 const appCall = (fn, ...args) => {
-  try { if (window.DeskbuddyApp && typeof window.DeskbuddyApp[fn] === 'function') window.DeskbuddyApp[fn](...args); } catch { /* older app */ }
+  try { if (hasApp(fn)) window.DeskbuddyApp[fn](...args); } catch { /* older app */ }
 };
 const needsYou = (now) => !$('takeover').hidden || (!!S.stop && leaveMode(new Date(now)));
 function maybeSleep(nowMs) {
@@ -1610,12 +1824,15 @@ applyUrlParams();
 addBuddy('clock', $('perch-clock'), { mood: 'happy', page: 'clock', wander: true });
 addBuddy('card', $('floor-card'), { mood: 'idle', page: 'bus', wander: true });
 addBuddy('night', $('perch-night'), { mood: 'sleep' });
+addBuddy('weather', $('perch-wx'), { mood: 'idle', page: 'weather', wander: true });
 addBuddy('takeover', $('to-track'), { mood: 'run', walking: true });
 bindUI();
 renderDots();
 renderStocks();
 watchBattery();
 renderBattery();
+appCall('setWakeOn', S.wakeOn); // tell the app how to listen for a wake-up
+appCall('setAutoUpdate', S.autoUpdate);
 renderStatus();
 keepAwake();
 registerSW();
@@ -1628,5 +1845,6 @@ if (document.fonts && document.fonts.ready) document.fonts.ready.then(perchOnDig
 requestAnimationFrame(() => {
   placeBuddy(buddies.clock, Math.random() * $('perch-clock').clientWidth, false);
   placeBuddy(buddies.card, Math.random() * $('floor-card').clientWidth, false);
+  placeBuddy(buddies.weather, Math.random() * $('perch-wx').clientWidth, false);
   setTimeout(() => say(page === 'bus' ? 'card' : 'clock', 'Hi!'), 900);
 });

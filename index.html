@@ -9,7 +9,7 @@
 <title>Deskbuddy</title>
 <link rel="manifest" href="manifest.json">
 <link rel="icon" type="image/png" href="icon-192.png">
-<link rel="stylesheet" href="style.css?v=7">
+<link rel="stylesheet" href="style.css?v=10">
 </head>
 <body>
 <div id="viewport" class="viewport">
@@ -46,6 +46,31 @@
             <div id="side-rows" class="side-rows"></div>
             <div id="wx-row" class="card wx-row" hidden><span id="wx-icon" class="wx-icon" aria-hidden="true"></span><span id="wx-text"></span></div>
           </div>
+        </div>
+      </section>
+
+      <section id="page-weather" class="page" aria-label="Weather" aria-hidden="true">
+        <header class="top">
+          <div class="title">Weather</div>
+          <div class="top-chip"><span id="wx-place"></span><span class="batt"></span></div>
+        </header>
+        <div class="wx-grid">
+          <div id="wx-main" class="card wx-main sky-night">
+            <div class="wx-now">
+              <div id="wx-scene" class="wx-scene" aria-hidden="true"></div>
+              <div class="wx-now-text">
+                <div id="wx-now-t" class="wx-now-t num"></div>
+                <div id="wx-now-c" class="wx-now-c"></div>
+                <div id="wx-now-x" class="wx-now-x"></div>
+                <div id="wx-now-r" class="wx-now-r"></div>
+              </div>
+            </div>
+            <div class="wx-shelf">
+              <div id="perch-wx" class="perch-wx"></div>
+              <div id="wx-hours" class="wx-hours" aria-label="Next 12 hours"></div>
+            </div>
+          </div>
+          <div id="wx-days" class="card wx-days" aria-label="The week"></div>
         </div>
       </section>
 
@@ -153,8 +178,19 @@
         <label>Clock<select id="f-h12"><option value="12">12-hour</option><option value="24">24-hour</option></select></label>
         <label>Pages<select id="f-rotate"><option value="on">Rotate</option><option value="off">Stay put</option></select></label>
         <label>Screen<select id="f-sleep"><option value="on">Sleep when quiet</option><option value="off">Always on</option></select></label>
+        <label id="f-wake-box">Wake on<select id="f-wake"><option value="tap">A tap on the table</option><option value="bump">A bump of the table</option><option value="shake">A shake of the phone</option></select></label>
       </div>
-      <p class="hint">Rotate moves between the pages on its own; swipe or tap the dots to switch yourself. Sleep when quiet: after a minute with no touch the screen goes black (kind to the OLED); a touch, a shake (in the app) or a leave-now alert brings it back.</p>
+      <p class="hint">Rotate moves between the pages on its own; swipe or tap the dots to switch yourself. Sleep when quiet: after a quiet minute the screen goes black (kind to the OLED), then the phone switches it off. A touch, a leave-now alert or, in the app, a tap on the table brings it back.</p>
+    </fieldset>
+
+    <fieldset>
+      <legend>Updates</legend>
+      <div id="f-upd-rows" class="upd-rows" aria-live="polite"></div>
+      <div class="upd-foot">
+        <label>Check for updates<select id="f-auto"><option value="on">Automatically</option><option value="off">Only when I ask</option></select></label>
+        <button id="f-upd" class="btn" type="button">Check now</button>
+      </div>
+      <p class="hint">Automatically: the dashboard updates itself within about 10 minutes of a new release, and the app tells you when a new version is ready to install.</p>
     </fieldset>
 
     <p id="f-status" class="hint"></p>
@@ -166,6 +202,6 @@
   </form>
 </div>
 
-<script src="app.js?v=7"></script>
+<script src="app.js?v=10"></script>
 </body>
 </html>
