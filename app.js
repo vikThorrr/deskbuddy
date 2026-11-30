@@ -5,7 +5,7 @@
 // The dashboard is drawn on a fixed 1920×1080 stage (the size the mockups use) and
 // scaled to fit the screen, so it always runs sideways and fills a 16:9 display.
 
-const VERSION = '0.4.1';
+const VERSION = '0.5.0';
 const SETTINGS_KEY = 'deskbuddy.settings'; // never rename: the phone would lose its setup
 const DEFAULTS = {
   stop: '', stopName: '', stopRoad: '', lat: null, lng: null,
@@ -34,6 +34,10 @@ const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 
 const SCRIPT_V = document.currentScript ? new URL(document.currentScript.src).searchParams.get('v') : null;
 const BOOTED = Date.now();
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+// Inside the Android app (android/ in the project) the user agent ends with "DeskbuddyApp/<version>".
+// The app is already full screen and keeps the screen on by itself.
+const APP_VERSION = (/\bDeskbuddyApp\/([\w.]+)/.exec(navigator.userAgent) || [])[1] || '';
+const IN_APP = !!APP_VERSION;
 
 // Motion tokens, shared with style.css (ui-ux-pro-max: one rhythm, spring in, quicker out).
 const EASE_OUT = 'cubic-bezier(.22,1,.36,1)';
@@ -808,7 +812,7 @@ function stepPage(dir) {
   showPage(PAGES[(PAGES.indexOf(page) + dir + PAGES.length) % PAGES.length], dir);
 }
 
-const isFullscreen = () => !!document.fullscreenElement || matchMedia('(display-mode: fullscreen)').matches;
+const isFullscreen = () => IN_APP || !!document.fullscreenElement || matchMedia('(display-mode: fullscreen)').matches;
 // Full screen needs a tap, so the first touch does it (hiding Android's status and nav bars)
 // and locks landscape. Installed from the home screen, the manifest already opens it that way.
 function enterFullscreen() {
@@ -890,13 +894,14 @@ async function keepAwake() {
 function renderStatus() {
   const age = Date.now() - bus.fetchedAt;
   const canLock = 'wakeLock' in navigator;
+  const kept = IN_APP || !!wakeLock;
   let level = 'ok';
   if (S.stop && bus.error && bus.error !== 'partial' && (!bus.fetchedAt || age > 2 * 60000)) level = 'bad';
-  else if (!wakeLock || (S.stop && bus.fetchedAt && age > 2 * 60000)) level = 'warn';
+  else if (!kept || (S.stop && bus.fetchedAt && age > 2 * 60000)) level = 'warn';
   const parts = [];
   if (bus.fetchedAt) parts.push(`bus data from ${fmtTime(bus.fetchedAt)}`);
   if (S.stop && bus.error) parts.push(bus.error === 'partial' ? 'some stops unreachable' : 'bus data unreachable');
-  parts.push(!canLock ? 'screen can sleep here: turn on Stay awake in Developer options' : wakeLock ? 'screen kept on' : 'screen may sleep');
+  parts.push(IN_APP ? 'screen kept on by the app' : !canLock ? 'screen can sleep here: turn on Stay awake in Developer options' : wakeLock ? 'screen kept on' : 'screen may sleep');
   const text = parts.join(' · ');
   const dot = $('status-dot');
   dot.className = `dot ${level}`;
@@ -949,7 +954,7 @@ function openSettings() {
   renderResults([]);
   setErr('f-stop-err', '');
   setErr('f-err', '');
-  $('f-version').textContent = `Deskbuddy ${VERSION}`;
+  $('f-version').textContent = `Deskbuddy ${VERSION}${IN_APP ? ` · app ${APP_VERSION}` : ''}`;
   renderStatus();
   renderPicked();
   renderTripsBox();
