@@ -1,6 +1,6 @@
 {
-  "versionCode": 1,
-  "versionName": "1.0",
+  "versionCode": 2,
+  "versionName": "1.1",
   "url": "https://vikthorrr.github.io/deskbuddy/app/deskbuddy.apk",
-  "notes": "First release of the Deskbuddy app."
+  "notes": "The screen sleeps after a quiet minute (kind to the OLED). Shake the phone or touch the screen to wake it; alerts wake it too. Shows the battery level."
 }

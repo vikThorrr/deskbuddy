@@ -211,3 +211,47 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
   *, *::before, *::after { animation: none !important; transition-duration: 0s !important; transition-delay: 0s !important; }
   .to-track { display: none; }
 }
+
+/* ---------- v0.6 ---------- */
+
+/* Stocks page (mockup "Markets") */
+.mk-grid { position: absolute; left: 56px; right: 56px; top: 130px; bottom: 110px; display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 26px; }
+.mk-chart { min-width: 0; min-height: 0; display: flex; flex-direction: column; padding: 40px 44px; }
+.mk-sym { font-size: 36px; font-weight: 600; color: var(--muted); }
+.mk-px { margin: 6px 0; font-size: 110px; font-weight: 700; line-height: 1.05; }
+.mk-ch { font-size: 38px; font-weight: 600; }
+.mk-svg { flex: 1; width: 100%; min-height: 0; margin-top: 24px; overflow: visible; }
+.mk-list { min-width: 0; display: flex; flex-direction: column; gap: 14px; }
+.mk-it { min-height: 112px; display: flex; align-items: center; gap: 20px; padding: 22px 30px; border: 3px solid transparent; cursor: pointer; transition: border-color var(--t-mid) ease, background-color var(--t-fast) ease; }
+.mk-it:active { background: var(--card2); }
+.mk-it.on { border-color: var(--track); }
+.mk-it .s1 { flex: none; width: 150px; font-size: 36px; font-weight: 700; }
+.mk-it .sp { flex: 1; min-width: 0; height: 60px; }
+.mk-it .v { flex: none; width: 190px; text-align: right; font-size: 34px; font-weight: 600; }
+.mk-it .c { flex: none; width: 150px; text-align: right; font-size: 32px; font-weight: 600; }
+.up { color: var(--green); }
+.down { color: var(--red); }
+.mk-note { padding: 22px 30px; font-size: 32px; line-height: 1.35; color: var(--muted); }
+
+/* Battery readout (clock corner and the top-right chips) */
+.batt { display: inline-flex; align-items: center; gap: 10px; font-size: 34px; color: var(--muted); }
+.batt:empty { display: none; }
+.batt svg { width: 46px; height: 26px; }
+.batt.low { color: var(--red); }
+.clock-batt { position: absolute; top: 40px; right: 60px; }
+
+/* Asleep: everything black (OLED pixels off) until a touch, a shake or an alert */
+.sleep { position: absolute; inset: 0; z-index: 9; background: #000; cursor: pointer; }
+
+/* Setup: editable lists of stops and places */
+.list { display: grid; gap: 6px; margin-bottom: 8px; }
+.list:empty { display: none; }
+.item { display: flex; align-items: center; gap: 10px; padding: 8px 8px 8px 14px; border-radius: 12px; background: var(--card); }
+.item-main { flex: 1; min-width: 0; display: grid; gap: 2px; }
+.item-main .r-name, .item-main .r-meta { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.step { flex: none; display: flex; align-items: center; gap: 2px; }
+.step-btn { width: 44px; height: 44px; border-radius: 50%; background: var(--card2); font-size: 22px; line-height: 1; transition: transform var(--t-fast) var(--spring); }
+.step-btn:active { transform: scale(.9); }
+.step-val { min-width: 54px; text-align: center; font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.sheet .dest-name { height: 38px; padding: 0 10px; font-weight: 600; }
+.sheet #f-dq { margin-bottom: 2px; }

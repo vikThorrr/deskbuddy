@@ -5,7 +5,7 @@
 // The dashboard is drawn on a fixed 1920×1080 stage (the size the mockups use) and
 // scaled to fit the screen, so it always runs sideways and fills a 16:9 display.
 
-const VERSION = '0.5.0';
+const VERSION = '0.6.0';
 const SETTINGS_KEY = 'deskbuddy.settings'; // never rename: the phone would lose its setup
 const DEFAULTS = {
   stop: '', stopName: '', stopRoad: '', lat: null, lng: null,
@@ -17,11 +17,15 @@ const DEFAULTS = {
   h12: true,
   rotate: true, // switch between the clock and bus pages on its own
   homeStops: [], // more stops around home to watch: [{ code, name, road, walk }]
-  trips: [], // destinations: [{ name, to: [stop codes there] }]
+  trips: [], // destinations: [{ name, to: [stop codes there], near }]
+  stocks: [], // tickers for the stocks page
+  finnhubKey: '', // the user's own free Finnhub key; lives only in this device's storage
+  sleepIdle: true, // OLED care: after a quiet minute the screen goes black (and the phone may switch it off)
 };
 const STAGE_W = 1920, STAGE_H = 1080;
-const PAGES = ['clock', 'bus'];
-const DWELL = { clock: 40000, bus: 20000 }; // how long each page stays up while rotating
+const ALL_PAGES = ['clock', 'bus', 'stocks'];
+const pages = () => (stocksOn() ? ALL_PAGES : ['clock', 'bus']); // stocks joins once you add tickers
+const DWELL = { clock: 40000, bus: 20000, stocks: 20000 }; // how long each page stays up while rotating
 const MANUAL_HOLD = 2 * 60000; // after you switch page yourself, rotation waits this long
 const SG_CENTER = { lat: 1.3521, lng: 103.8198 };
 const BUS_URL = 'https://arrivelah2.busrouter.sg/?id=';
@@ -61,6 +65,9 @@ function loadSettings() {
   if (typeof s.rotate !== 'boolean') s.rotate = true;
   if (!Array.isArray(s.homeStops)) s.homeStops = [];
   if (!Array.isArray(s.trips)) s.trips = [];
+  if (!Array.isArray(s.stocks)) s.stocks = [];
+  if (typeof s.finnhubKey !== 'string') s.finnhubKey = '';
+  if (typeof s.sleepIdle !== 'boolean') s.sleepIdle = true;
   return s;
 }
 function saveSettings() {
@@ -104,6 +111,7 @@ function applyUrlParams() {
       return { name: name.trim(), to: codes.split('.').map((c) => c.trim()).filter((c) => /^\d{5}$/.test(c)) };
     }).filter((t) => t.name && t.to.length).slice(0, 4);
   }
+  if (p.has('stocks')) S.stocks = parseTickers(p.get('stocks'));
   saveSettings();
   history.replaceState(null, '', location.pathname);
 }
@@ -276,9 +284,10 @@ function loadStops() {
 // Stops set by URL only have codes; fill in names and the main stop's position (used for
 // weather). With destinations but no extra stops, also watch every stop within 220 m of
 // the main one: buses in different directions leave from different sides of the road.
+// (Since 0.6 you pick your stops in setup, so this only fills in names.)
 async function resolveStopDetails() {
   const needNames = (S.stop && (!S.stopName || S.lat == null)) || S.homeStops.some((h) => !h.name);
-  const needNearby = S.stop && S.trips.length && !S.homeStops.length;
+  const needNearby = false;
   if (!needNames && !needNearby) return;
   try {
     const stops = await loadStops();
@@ -359,7 +368,8 @@ function ensureReach() {
 
 let bus = { services: [], byStop: {}, fetchedAt: 0, error: '' };
 let busBusy = false, busLastTry = 0, injectedUntil = 0;
-let currentPlan = null, dismissed = null;
+let currentPlan = null, dismissed = null, alertFor = null;
+const TAKEOVER_MS = 5 * 60000; // "Leave now" stays up at most this long per bus
 
 function normalizeServices(list) {
   return (Array.isArray(list) ? list : []).map((s) => {
@@ -627,8 +637,11 @@ function react(p, nowMs, first, dest, alt) {
     else if (mood === 'run') say('card', 'Go go go!');
   }
   renderClockLine(nowMs, first, dest);
-  if (p && p.state === 'go' && !isDismissed(p) && $('settings').hidden) showTakeover(p, nowMs, alt);
-  else hideTakeover();
+  if (p && p.state === 'go' && !isDismissed(p) && $('settings').hidden) {
+    if (!alertFor || alertFor.no !== p.no || Math.abs(alertFor.t - p.t) > 3 * 60000) alertFor = { no: p.no, t: p.t, since: nowMs };
+    if (nowMs - alertFor.since >= TAKEOVER_MS) { dismissed = { no: p.no, t: p.t }; hideTakeover(); }
+    else showTakeover(p, nowMs, alt);
+  } else hideTakeover();
 }
 
 // New rows slide in one after another; with all=true, every row does (when the bus page arrives).
@@ -789,27 +802,37 @@ function showPage(p, dir = 1) {
   const from = $(`page-${page}`), to = $(`page-${p}`);
   page = p;
   pageSince = Date.now();
-  for (const name of PAGES) {
+  for (const name of ALL_PAGES) {
     const el = $(`page-${name}`);
     el.classList.toggle('on', name === p);
     el.setAttribute('aria-hidden', String(name !== p));
   }
-  [...$('dots').children].forEach((d, i) => d.classList.toggle('on', PAGES[i] === p));
+  renderDots();
   if (motionOK()) {
     to.animate([{ opacity: 0, transform: `translateX(${70 * dir}px) scale(.985)` }, { opacity: 1, transform: 'none' }], { duration: T_ENTER, easing: EASE_OUT });
     from.animate([{ opacity: 1, transform: 'none' }, { opacity: 0, transform: `translateX(${-70 * dir}px) scale(.985)` }], { duration: T_EXIT, easing: EASE_IN });
   }
   if (p === 'bus') enterRows(true);
+  if (p === 'stocks') { lastStocksKey = ''; renderStocks(); }
 }
 function choosePage(now) {
   if (S.stop && leaveMode(now)) return 'bus'; // commute or trip: keep the countdown up
+  const list = pages();
+  if (!list.includes(page)) return 'clock';
   const ms = now.getTime();
   if (ms < manualUntil || !S.rotate || reducedMotion.matches) return page;
-  return ms - pageSince >= DWELL[page] ? PAGES[(PAGES.indexOf(page) + 1) % PAGES.length] : page;
+  return ms - pageSince >= DWELL[page] ? list[(list.indexOf(page) + 1) % list.length] : page;
 }
+function renderDots() {
+  const list = pages(), dots = $('dots');
+  if (dots.children.length !== list.length) dots.innerHTML = list.map(() => '<i></i>').join('');
+  [...dots.children].forEach((d, i) => d.classList.toggle('on', list[i] === page));
+}
+
 function stepPage(dir) {
   manualUntil = Date.now() + MANUAL_HOLD;
-  showPage(PAGES[(PAGES.indexOf(page) + dir + PAGES.length) % PAGES.length], dir);
+  const list = pages();
+  showPage(list[(Math.max(0, list.indexOf(page)) + dir + list.length) % list.length], dir);
 }
 
 const isFullscreen = () => IN_APP || !!document.fullscreenElement || matchMedia('(display-mode: fullscreen)').matches;
@@ -826,6 +849,8 @@ function enterFullscreen() {
 // Press and hold anywhere opens setup; swipe sideways switches page.
 let press = null, pressTimer = 0, suppressUntil = 0, longPressed = false;
 function onPointerDown(e) {
+  lastTouch = Date.now();
+  if (sleeping) { wakeUp(false); suppressUntil = Date.now() + 600; press = null; return; } // this touch only wakes it
   if (e.pointerType === 'touch' && enterFullscreen()) suppressUntil = Date.now() + 600; // this tap only goes full screen
   if (!wakeLock) keepAwake();
   press = { x: e.clientX, y: e.clientY };
@@ -879,6 +904,7 @@ function driftNight() {
 
 let wakeLock = null;
 async function keepAwake() {
+  if (sleeping) return;
   if (!('wakeLock' in navigator) || document.visibilityState !== 'visible' || wakeLock) return;
   try {
     wakeLock = await navigator.wakeLock.request('screen');
@@ -935,13 +961,19 @@ function registerSW() {
 
 /* ---------- setup sheet ---------- */
 
-let draft = null, results = [], searchTimer = 0, chipsFor = '', locating = false;
+// The sheet edits a draft; Save copies it into the settings. Stops are a list: the first is
+// the main one (weather, and the bus page when there are no places). Places are named groups
+// of stops: the stop you pick plus everything within 250 m (both sides of the road, other exits).
+let draft = null, chipsFor = '', locating = false;
+const searchTimers = {}, searchLists = {};
 
 function setErr(id, msg) { $(id).textContent = msg; }
 
 function openSettings() {
   draft = JSON.parse(JSON.stringify(S));
-  $('f-walk').value = draft.walk;
+  draft.stopsList = S.stop
+    ? [{ code: S.stop, name: S.stopName, road: S.stopRoad, lat: S.lat, lng: S.lng, walk: S.walk }, ...S.homeStops.map((h) => ({ ...h }))]
+    : [];
   $('f-buffer').value = draft.buffer;
   $('f-cd').value = draft.commuteDays;
   $('f-cs').value = draft.commuteStart;
@@ -950,19 +982,21 @@ function openSettings() {
   $('f-ne').value = draft.nightEnd;
   $('f-h12').value = draft.h12 ? '12' : '24';
   $('f-rotate').value = draft.rotate ? 'on' : 'off';
-  $('f-q').value = '';
-  renderResults([]);
-  setErr('f-stop-err', '');
-  setErr('f-err', '');
+  $('f-sleep').value = draft.sleepIdle ? 'on' : 'off';
+  $('f-stocks').value = draft.stocks.join(', ');
+  $('f-fhkey').value = draft.finnhubKey;
+  for (const id of ['f-q', 'f-dq']) $(id).value = '';
+  for (const id of ['f-results', 'f-dresults']) renderResults(id, []);
+  for (const id of ['f-stop-err', 'f-dest-err', 'f-err']) setErr(id, '');
   $('f-version').textContent = `Deskbuddy ${VERSION}${IN_APP ? ` · app ${APP_VERSION}` : ''}`;
   renderStatus();
-  renderPicked();
-  renderTripsBox();
+  renderStopsList();
+  renderDestList();
   loadChips();
   hideTakeover();
   $('settings').hidden = false;
   $('settings').scrollTop = 0;
-  loadStops().catch(() => {}); // warm up the search
+  loadStops().catch(() => {}); // warm up the searches
 }
 
 function closeSettings() {
@@ -970,54 +1004,90 @@ function closeSettings() {
   draft = null;
 }
 
-function renderPicked() {
-  const el = $('f-picked');
-  if (!draft.stop) { el.className = 'hint'; el.textContent = 'No stop picked yet.'; return; }
-  el.className = 'picked';
-  el.innerHTML = `<span class="r-name">${esc(draft.stopName || `Stop ${draft.stop}`)}</span>`
-    + `<span class="r-meta">${draft.stopRoad ? `${esc(draft.stopRoad)} · ` : ''}${esc(draft.stop)}</span>`;
+const X_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>';
+
+function renderStopsList() {
+  const list = draft.stopsList;
+  $('f-stops').innerHTML = list.length
+    ? list.map((s, i) => {
+      const label = esc(s.name || `Stop ${s.code}`);
+      return `<div class="item" data-i="${i}">`
+        + `<div class="item-main"><span class="r-name">${label}</span>`
+        + `<span class="r-meta">${s.road ? `${esc(s.road)} · ` : ''}${esc(s.code)}${i === 0 ? ' · main stop' : ''}</span></div>`
+        + `<div class="step"><button type="button" class="step-btn" data-act="walk-" aria-label="Less walking time to ${label}">−</button>`
+        + `<span class="step-val">${s.walk} min</span>`
+        + `<button type="button" class="step-btn" data-act="walk+" aria-label="More walking time to ${label}">+</button></div>`
+        + `<button type="button" class="icon-btn" data-act="del" aria-label="Remove ${label}">${X_ICON}</button></div>`;
+    }).join('')
+    : '<p class="hint">No stops yet. Search below, or use Near me while you’re at home.</p>';
 }
 
-// Destinations are set by the one-time setup link; here you can see them and remove them.
-function renderTripsBox() {
-  $('f-trips-box').hidden = !draft.trips.length;
-  $('f-trips').textContent = draft.trips.map((t) => t.name).join(' · ');
-  const watched = [{ name: draft.stopName || draft.stop, walk: draft.walk }, ...draft.homeStops];
-  $('f-home').textContent = watched.map((h) => `${h.name || h.code} (${h.walk} min)`).join(', ');
+function renderDestList() {
+  $('f-dests').innerHTML = draft.trips.map((t, i) => `<div class="item" data-i="${i}">`
+    + `<div class="item-main"><input class="dest-name" value="${esc(t.name)}" aria-label="Name for this place" maxlength="30">`
+    + `<span class="r-meta">${t.to.length} stop${t.to.length === 1 ? '' : 's'}${t.near ? ` around ${esc(t.near)}` : ''}</span></div>`
+    + `<button type="button" class="icon-btn" data-act="del" aria-label="Remove ${esc(t.name)}">${X_ICON}</button></div>`).join('');
+  $('f-svcs-box').hidden = draft.trips.length > 0; // with places, buses are picked by where they go
 }
 
-function renderResults(list, empty = '') {
-  results = list;
-  $('f-results').innerHTML = list.length
+function onStopsClick(e) {
+  const btn = e.target.closest('button[data-act]');
+  if (!btn || !draft) return;
+  const i = +btn.closest('.item').dataset.i;
+  const s = draft.stopsList[i];
+  if (btn.dataset.act === 'del') {
+    draft.stopsList.splice(i, 1);
+    if (i === 0) { draft.services = []; loadChips(); }
+  } else {
+    s.walk = Math.max(0, Math.min(30, s.walk + (btn.dataset.act === 'walk+' ? 1 : -1)));
+  }
+  renderStopsList();
+}
+
+function onDestsClick(e) {
+  const btn = e.target.closest('button[data-act="del"]');
+  if (!btn || !draft) return;
+  draft.trips.splice(+btn.closest('.item').dataset.i, 1);
+  setErr('f-dest-err', '');
+  renderDestList();
+}
+
+function onDestRename(e) {
+  if (!draft || !e.target.classList.contains('dest-name')) return;
+  draft.trips[+e.target.closest('.item').dataset.i].name = e.target.value;
+}
+
+function renderResults(id, list, empty = '') {
+  searchLists[id] = list;
+  $(id).innerHTML = list.length
     ? list.map((s, i) => `<button type="button" class="result" data-i="${i}"><span class="r-name">${esc(s.name || `Stop ${s.code}`)}</span>`
       + `<span class="r-meta">${s.road ? `${esc(s.road)} · ` : ''}${esc(s.code)}${s.dist != null ? ` · ${fmtDist(s.dist)}` : ''}</span></button>`).join('')
     : empty ? `<p class="hint">${esc(empty)}</p>` : '';
 }
 
-function onSearchInput() {
-  clearTimeout(searchTimer);
-  searchTimer = setTimeout(runSearch, 200);
-}
-
-async function runSearch() {
-  if (!draft) return;
-  const q = $('f-q').value.trim();
-  setErr('f-stop-err', '');
-  if (q.length < 2) { renderResults([]); return; }
-  let stops;
-  try {
-    stops = await loadStops();
-  } catch {
-    if (/^\d{5}$/.test(q)) renderResults([{ code: q, name: '', road: '', lat: null, lng: null }]);
-    else setErr('f-stop-err', 'Couldn’t load the stop list. Type the 5-digit code from the stop sign instead.');
-    return;
-  }
-  if (!draft || q !== $('f-q').value.trim()) return; // closed, or still typing
-  const ql = q.toLowerCase();
-  const hits = /^\d+$/.test(q)
-    ? stops.filter((s) => s.code.startsWith(q))
-    : stops.filter((s) => s.name.toLowerCase().includes(ql) || s.road.toLowerCase().includes(ql));
-  renderResults(hits.slice(0, 8), 'No stops match that. Try the road name or the stop code.');
+// Both searches (your stops, and places you go) look through the same stop list.
+function onSearch(inputId, resultsId, errId) {
+  clearTimeout(searchTimers[inputId]);
+  searchTimers[inputId] = setTimeout(async () => {
+    if (!draft) return;
+    const q = $(inputId).value.trim();
+    setErr(errId, '');
+    if (q.length < 2) { renderResults(resultsId, []); return; }
+    let stops;
+    try {
+      stops = await loadStops();
+    } catch {
+      if (/^\d{5}$/.test(q)) renderResults(resultsId, [{ code: q, name: '', road: '', lat: null, lng: null }]);
+      else setErr(errId, 'Couldn’t load the stop list. Type the 5-digit code from the stop sign instead.');
+      return;
+    }
+    if (!draft || q !== $(inputId).value.trim()) return; // closed, or still typing
+    const ql = q.toLowerCase();
+    const hits = /^\d+$/.test(q)
+      ? stops.filter((s) => s.code.startsWith(q))
+      : stops.filter((s) => s.name.toLowerCase().includes(ql) || s.road.toLowerCase().includes(ql));
+    renderResults(resultsId, hits.slice(0, 8), 'No stops match that. Try the road name or the stop code.');
+  }, 200);
 }
 
 function nearMe() {
@@ -1033,7 +1103,7 @@ function nearMe() {
       const { latitude: lat, longitude: lng } = pos.coords;
       const stops = await loadStops();
       if (!draft) return;
-      renderResults(stops.map((s) => ({ ...s, dist: metres(lat, lng, s.lat, s.lng) })).sort((a, b) => a.dist - b.dist).slice(0, 6));
+      renderResults('f-results', stops.map((s) => ({ ...s, dist: metres(lat, lng, s.lat, s.lng) })).sort((a, b) => a.dist - b.dist).slice(0, 6));
     } catch {
       setErr('f-stop-err', 'Couldn’t load the stop list. Try again in a moment.');
     }
@@ -1051,20 +1121,38 @@ function metres(lat1, lng1, lat2, lng2) {
 }
 const fmtDist = (m) => (m < 1000 ? `${m} m` : `${(m / 1000).toFixed(1)} km`);
 
-function pickStop(st) {
-  // A new main stop means new neighbours; they're found again on save if you have destinations.
-  Object.assign(draft, { stop: st.code, stopName: st.name || '', stopRoad: st.road || '', lat: st.lat ?? null, lng: st.lng ?? null, services: [], homeStops: [] });
+function addStop(st) {
+  if (!draft.stopsList.some((s) => s.code === st.code)) {
+    // From "Near me" the distance gives a first guess at the walk (about 80 m a minute).
+    const walk = st.dist != null ? Math.max(1, Math.ceil(st.dist / 80)) : 3;
+    draft.stopsList.push({ code: st.code, name: st.name || '', road: st.road || '', lat: st.lat ?? null, lng: st.lng ?? null, walk });
+    if (draft.stopsList.length === 1) { draft.services = []; loadChips(); }
+  }
   $('f-q').value = '';
-  renderResults([]);
-  renderPicked();
-  renderTripsBox();
-  loadChips();
+  renderResults('f-results', []);
+  renderStopsList();
+}
+
+async function addDest(st) {
+  if (draft.trips.length >= 4) { setErr('f-dest-err', 'Up to 4 places fit on the bus page. Remove one first.'); return; }
+  let to = [st.code];
+  try {
+    const stops = await loadStops();
+    if (st.lat != null) to = stops.filter((s) => metres(st.lat, st.lng, s.lat, s.lng) <= 250).map((s) => s.code);
+  } catch { /* offline: just the one stop */ }
+  if (!draft) return;
+  const name = (st.name || `Stop ${st.code}`).replace(/^(Bef|Aft|Opp)\s+/i, '').replace(/\s+Exit\s+\w+$/i, '').trim();
+  draft.trips.push({ name, to: [...new Set(to.concat(st.code))], near: st.name || st.code });
+  $('f-dq').value = '';
+  renderResults('f-dresults', []);
+  renderDestList();
 }
 
 async function loadChips() {
   const box = $('f-svcs');
-  if (!draft.stop) { box.innerHTML = '<p class="hint">Pick a stop first.</p>'; return; }
-  const stop = draft.stop;
+  const main = draft.stopsList[0];
+  if (!main) { box.innerHTML = '<p class="hint">Add a stop first.</p>'; return; }
+  const stop = main.code;
   chipsFor = stop;
   box.innerHTML = '<p class="hint">Loading services…</p>';
   let nos = [];
@@ -1090,34 +1178,321 @@ function toggleChip(e) {
   chip.setAttribute('aria-pressed', String(i < 0));
 }
 
+function parseTickers(v) {
+  return [...new Set(String(v || '').toUpperCase().split(/[\s,]+/).map((x) => x.trim())
+    .filter((x) => /^[A-Z0-9.\-^=]{1,15}$/.test(x)))].slice(0, 6);
+}
+
 function onSave(e) {
   e.preventDefault();
   if (!draft) return;
-  const walk = intIn($('f-walk').value, 0, 30);
   const buffer = intIn($('f-buffer').value, 0, 10);
   const times = ['f-cs', 'f-ce', 'f-ns', 'f-ne'].map((id) => $(id).value);
-  if (walk === null) { setErr('f-err', 'Walk time must be a whole number of minutes, 0 to 30.'); return; }
   if (buffer === null) { setErr('f-err', 'Buffer must be a whole number of minutes, 0 to 10.'); return; }
   if (times.some((t) => parseHM(t) === null)) { setErr('f-err', 'Fill in all four times.'); return; }
-  const stopChanged = draft.stop !== S.stop;
+  const trips = draft.trips.map((t) => ({ ...t, name: t.name.trim() })).filter((t) => t.to.length);
+  if (trips.some((t) => !t.name)) { setErr('f-err', 'Give every place a name.'); return; }
+  const { stopsList, ...rest } = draft;
+  const [main, ...others] = stopsList;
+  const stopsChanged = (main ? main.code : '') !== S.stop
+    || others.map((o) => o.code).join() !== S.homeStops.map((h) => h.code).join();
   S = {
-    ...draft, walk, buffer,
+    ...rest,
+    stop: main ? main.code : '', stopName: main ? main.name : '', stopRoad: main ? main.road : '',
+    lat: main ? (main.lat ?? null) : null, lng: main ? (main.lng ?? null) : null, walk: main ? main.walk : S.walk,
+    homeStops: others.map(({ code, name, road, walk }) => ({ code, name, road, walk })),
+    trips, buffer,
     commuteDays: $('f-cd').value, commuteStart: times[0], commuteEnd: times[1],
     nightStart: times[2], nightEnd: times[3], h12: $('f-h12').value === '12',
     rotate: $('f-rotate').value === 'on',
+    sleepIdle: $('f-sleep').value === 'on',
+    stocks: parseTickers($('f-stocks').value),
+    finnhubKey: $('f-fhkey').value.trim(),
   };
   saveSettings();
   closeSettings();
-  if (stopChanged) { bus = { services: [], byStop: {}, fetchedAt: 0, error: '' }; wxLastTry = 0; }
+  if (stopsChanged) { bus = { services: [], byStop: {}, fetchedAt: 0, error: '' }; wxLastTry = 0; }
   reachKey = '';
+  mkLastTry = 0;
+  lastStocksKey = '';
   resolveStopDetails();
   busLastTry = 0;
   dismissed = null;
   invalidate();
+  renderDots();
   renderStatus();
+  renderStocks();
   tick();
   say(page === 'bus' ? 'card' : 'clock', 'Saved!');
 }
+
+function bindSetup() {
+  $('set-close').addEventListener('click', closeSettings);
+  $('set-form').addEventListener('submit', onSave);
+  // Enter in a text box shouldn't save and close the whole sheet.
+  $('set-form').addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.matches('input')) e.preventDefault(); });
+  $('set-form').addEventListener('input', (e) => { setErr('f-err', ''); onDestRename(e); });
+  $('f-q').addEventListener('input', () => onSearch('f-q', 'f-results', 'f-stop-err'));
+  $('f-dq').addEventListener('input', () => onSearch('f-dq', 'f-dresults', 'f-dest-err'));
+  $('f-near').addEventListener('click', nearMe);
+  $('f-results').addEventListener('click', (e) => {
+    const b = e.target.closest('.result');
+    if (b && draft) addStop(searchLists['f-results'][+b.dataset.i]);
+  });
+  $('f-dresults').addEventListener('click', (e) => {
+    const b = e.target.closest('.result');
+    if (b && draft) addDest(searchLists['f-dresults'][+b.dataset.i]);
+  });
+  $('f-stops').addEventListener('click', onStopsClick);
+  $('f-dests').addEventListener('click', onDestsClick);
+  $('f-svcs').addEventListener('click', toggleChip);
+}
+
+/* ---------- stocks: Finnhub quotes, with your own free key kept only on this device ---------- */
+
+const FINNHUB = 'https://finnhub.io/api/v1/';
+const TICKS_KEY = 'deskbuddy.ticks'; // today's prices per ticker, for the charts (never rename)
+let quotes = {}, market = null, mkBusy = false, mkLastTry = 0, mkError = '', mkSelected = 0, lastStocksKey = '';
+let ticks = loadTicks();
+const stocksOn = () => S.stocks.length > 0;
+
+function loadTicks() {
+  try {
+    const t = JSON.parse(localStorage.getItem(TICKS_KEY) || 'null');
+    if (t && t.bySym) return t;
+  } catch { /* start fresh */ }
+  return { day: '', bySym: {} };
+}
+function saveTicks() { try { localStorage.setItem(TICKS_KEY, JSON.stringify(ticks)); } catch { /* fine */ } }
+
+// New York wall-clock time for a moment (Intl knows its daylight saving).
+function etWall(ms) {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/New_York', hourCycle: 'h23', weekday: 'short',
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+  }).formatToParts(new Date(ms)).map((x) => [x.type, x.value]));
+  return { y: +p.year, mo: +p.month, d: +p.day, h: +p.hour, mi: +p.minute, wd: p.weekday };
+}
+// That New York date at h:mi, as a timestamp (using the offset in force at refMs).
+function etMs(w, h, mi, refMs) {
+  const r = etWall(refMs);
+  const offset = Date.UTC(r.y, r.mo - 1, r.d, r.h, r.mi) - Math.floor(refMs / 60000) * 60000;
+  return Date.UTC(w.y, w.mo - 1, w.d, h, mi) - offset;
+}
+function nextOpenMs(nowMs) {
+  for (let i = 0; i < 8; i++) {
+    const ref = nowMs + i * 86400000;
+    const w = etWall(ref);
+    if (w.wd === 'Sat' || w.wd === 'Sun') continue;
+    const open = etMs(w, 9, 30, ref);
+    if (open > nowMs) return open;
+  }
+  return null;
+}
+function marketText(nowMs) {
+  if (!S.finnhubKey) return 'Add your key in setup';
+  if (!market) return '';
+  if (market.session === 'regular') return `Open · closes ${fmtTime(etMs(etWall(nowMs), 16, 0, nowMs))}`;
+  if (market.session === 'pre-market') return 'Pre-market';
+  if (market.session === 'post-market') return 'After hours';
+  const open = nextOpenMs(nowMs);
+  const when = open ? `${open - nowMs > 20 * 3600000 ? `${DAYS[new Date(open).getDay()].slice(0, 3)} ` : ''}${fmtTime(open)}` : '';
+  return `${market.holiday ? `${market.holiday} · ` : ''}Closed${when ? ` · opens ${when}` : ''}`;
+}
+
+async function fetchStocks() {
+  const key = S.finnhubKey;
+  const syms = S.stocks.slice(0, 6);
+  if (!key || !syms.length) return;
+  const get = (path) => fetchJSON(`${FINNHUB}${path}${path.includes('?') ? '&' : '?'}token=${encodeURIComponent(key)}`);
+  try { market = await get('stock/market-status?exchange=US'); } catch { /* keep the last status */ }
+  const got = await Promise.all(syms.map((s) => get(`quote?symbol=${encodeURIComponent(s)}`).then((r) => [s, r]).catch((e) => [s, null, e])));
+  const w = etWall(Date.now());
+  const day = `${w.y}-${pad(w.mo)}-${pad(w.d)}`;
+  if (ticks.day !== day) ticks = { day, bySym: {} };
+  let ok = 0, refused = false;
+  for (const [s, r, e] of got) {
+    if (e && /HTTP 40[13]/.test(e.message)) refused = true;
+    if (!r || !(r.c > 0)) continue;
+    quotes[s] = r;
+    ok++;
+    // Build today's chart from what we see while a session is on.
+    if (market && market.session) {
+      const list = (ticks.bySym[s] = ticks.bySym[s] || []);
+      const last = list[list.length - 1];
+      if (!last || Date.now() - last[0] >= 50000) list.push([Date.now(), r.c]);
+      else last[1] = r.c;
+      if (list.length > 420) list.splice(0, list.length - 420);
+    }
+  }
+  mkError = refused ? 'key' : ok ? '' : 'offline';
+  saveTicks();
+  lastStocksKey = '';
+  renderStocks();
+}
+
+function maybeFetchStocks(now) {
+  if (!stocksOn() || !S.finnhubKey) return;
+  const ms = now.getTime();
+  const every = market && market.session ? 60000 : 15 * 60000; // a call per ticker; the free tier allows 60 a minute
+  if (mkBusy || document.hidden || ms - mkLastTry < every) return;
+  mkLastTry = ms;
+  mkBusy = true;
+  fetchStocks().finally(() => { mkBusy = false; });
+}
+
+function seriesFor(s) {
+  const q = quotes[s];
+  const pts = ticks.bySym[s] || [];
+  return pts.length >= 2 ? pts : q ? [[0, q.pc], [1, q.c]] : []; // until today's ticks build up: yesterday's close → now
+}
+function linePath(pts, w, h, inset) {
+  if (pts.length < 2) return '';
+  const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
+  const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+  const X = (x) => (x1 === x0 ? 0 : ((x - x0) / (x1 - x0)) * w);
+  const Y = (y) => (y1 === y0 ? h / 2 : inset + (1 - (y - y0) / (y1 - y0)) * (h - inset * 2));
+  return pts.map((p, i) => `${i ? 'L' : 'M'}${X(p[0]).toFixed(1)} ${Y(p[1]).toFixed(1)}`).join(' ');
+}
+function chartSvg(pts, up) {
+  const col = up ? '#30D158' : '#FF453A';
+  const d = linePath(pts, 600, 220, 12);
+  if (!d) return '';
+  const [cx, cy] = d.slice(d.lastIndexOf('L') + 1).trim().split(' ');
+  return `<defs><linearGradient id="mkg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${col}" stop-opacity=".35"/>`
+    + `<stop offset="1" stop-color="${col}" stop-opacity="0"/></linearGradient></defs>`
+    + `<path d="${d} L600 220 L0 220Z" fill="url(#mkg)"/>`
+    + `<path d="${d}" fill="none" stroke="${col}" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>`
+    + `<circle cx="${cx}" cy="${cy}" r="8" fill="${col}"/>`;
+}
+function sparkSvg(pts, up) {
+  const d = linePath(pts, 100, 30, 3);
+  return d ? `<path d="${d}" fill="none" stroke="${up ? '#30D158' : '#FF453A'}" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>` : '';
+}
+
+const money = (v) => v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const pctOf = (q) => (q.dp != null ? q.dp : q.pc ? ((q.c - q.pc) / q.pc) * 100 : 0);
+const signed = (v, s) => `${v >= 0 ? '+' : '−'}${s}`;
+
+function renderStocks() {
+  const syms = S.stocks.slice(0, 6);
+  if (!syms.length) return;
+  const nowMs = Date.now();
+  mkSelected = Math.min(mkSelected, syms.length - 1);
+  const sel = syms[mkSelected];
+  const q = quotes[sel];
+  const up = q ? q.c >= q.pc : true;
+  let note = '';
+  if (!S.finnhubKey) note = 'Prices need a free API key from finnhub.io. Press and hold anywhere, then add it under Stocks.';
+  else if (mkError === 'key') note = 'Finnhub didn’t accept your key. Check it in setup.';
+  else if (mkError === 'offline' && !Object.keys(quotes).length) note = 'Can’t reach Finnhub right now, retrying.';
+  const rows = syms.map((s, i) => {
+    const r = quotes[s];
+    const u = r ? r.c >= r.pc : true;
+    return `<div class="card mk-it${i === mkSelected ? ' on' : ''}" data-i="${i}" role="button" tabindex="0" aria-label="Show ${esc(s)}">`
+      + `<span class="s1">${esc(s)}</span>`
+      + `<svg class="sp" viewBox="0 0 100 30" preserveAspectRatio="none" aria-hidden="true">${r ? sparkSvg(seriesFor(s), u) : ''}</svg>`
+      + `<span class="v num">${r ? money(r.c) : '–'}</span>`
+      + `<span class="c num ${u ? 'up' : 'down'}">${r ? signed(pctOf(r), `${Math.abs(pctOf(r)).toFixed(2)}%`) : ''}</span></div>`;
+  }).join('') + (note ? `<div class="mk-note">${esc(note)}</div>` : '');
+  const chart = q ? chartSvg(seriesFor(sel), up) : '';
+  const status = marketText(nowMs);
+  const key = [sel, status, chart, rows].join('\u0001');
+  if (key === lastStocksKey) return;
+  lastStocksKey = key;
+  $('mk-status').textContent = status;
+  $('mk-sym').textContent = sel;
+  tickText($('mk-px'), q ? `$${money(q.c)}` : '–');
+  const ch = $('mk-ch');
+  ch.textContent = q ? `${signed(q.c - q.pc, money(Math.abs(q.c - q.pc)))} (${signed(pctOf(q), `${Math.abs(pctOf(q)).toFixed(2)}%`)}) today` : S.finnhubKey ? 'Loading…' : '';
+  ch.className = `mk-ch num ${up ? 'up' : 'down'}`;
+  $('mk-svg').innerHTML = chart;
+  $('mk-list').innerHTML = rows;
+}
+
+function onStocksTap(e) {
+  const it = e.target.closest('.mk-it');
+  if (!it) return;
+  mkSelected = +it.dataset.i;
+  manualUntil = Date.now() + MANUAL_HOLD;
+  lastStocksKey = '';
+  renderStocks();
+}
+
+/* ---------- battery ---------- */
+
+// The Android app reports the battery itself (it calls window.dbBattery); browsers use the Battery API.
+let battery = null; // { level: 0..1, charging }
+function battSvg(level, charging) {
+  return '<svg viewBox="0 0 46 26" aria-hidden="true">'
+    + '<rect x="1.5" y="1.5" width="38" height="23" rx="5" fill="none" stroke="currentColor" stroke-width="3"/>'
+    + '<rect x="41" y="8" width="4" height="10" rx="2" fill="currentColor"/>'
+    + `<rect x="5.5" y="5.5" width="${Math.max(2, Math.round(30 * level))}" height="15" rx="2.5" fill="currentColor"/>`
+    + (charging ? '<path d="M22 2.5l-8 12h6.5l-3 9 9.5-13H20.5l3.5-8z" fill="#000" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>' : '')
+    + '</svg>';
+}
+function renderBattery() {
+  const pct = battery ? Math.round(battery.level * 100) : 0;
+  const html = battery ? `${battSvg(battery.level, battery.charging)}<span class="num">${pct}%</span>` : '';
+  for (const el of document.querySelectorAll('.batt')) {
+    if (el.innerHTML !== html) el.innerHTML = html;
+    el.classList.toggle('low', !!battery && pct <= 20 && !battery.charging);
+    el.setAttribute('aria-label', battery ? `Battery ${pct}%${battery.charging ? ', charging' : ''}` : '');
+  }
+}
+window.dbBattery = (pct, charging) => {
+  battery = { level: Math.max(0, Math.min(100, +pct || 0)) / 100, charging: !!charging, fromApp: true };
+  renderBattery();
+};
+async function watchBattery() {
+  if (!navigator.getBattery) return;
+  try {
+    const b = await navigator.getBattery();
+    const update = () => {
+      if (battery && battery.fromApp) return; // the app's numbers win
+      battery = { level: b.level, charging: b.charging };
+      renderBattery();
+    };
+    b.addEventListener('levelchange', update);
+    b.addEventListener('chargingchange', update);
+    update();
+  } catch { /* no battery info here */ }
+}
+
+/* ---------- screen sleep ---------- */
+
+// After a quiet minute (no touch) the screen goes black and the phone may switch it off.
+// A touch (or, in the app, a shake) brings it back. It stays on, and wakes, while something
+// needs you: the "Leave now" alert, or the countdown during your commute or a trip.
+const IDLE_MS = 60000;
+let lastTouch = Date.now(), sleeping = false;
+const appCall = (fn, ...args) => {
+  try { if (window.DeskbuddyApp && typeof window.DeskbuddyApp[fn] === 'function') window.DeskbuddyApp[fn](...args); } catch { /* older app */ }
+};
+const needsYou = (now) => !$('takeover').hidden || (!!S.stop && leaveMode(new Date(now)));
+function maybeSleep(nowMs) {
+  if (needsYou(nowMs)) { if (sleeping) wakeUp(true); else lastTouch = nowMs; return; }
+  if (!S.sleepIdle || sleeping || !$('settings').hidden) return;
+  if (nowMs - lastTouch >= IDLE_MS) goToSleep();
+}
+function goToSleep() {
+  sleeping = true;
+  document.body.classList.add('is-asleep');
+  $('sleep').hidden = false;
+  appCall('setAwake', false); // the app stops holding the screen on; the phone's own timeout turns it off
+  if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+}
+function wakeUp(forAlert) {
+  sleeping = false;
+  lastTouch = Date.now();
+  document.body.classList.remove('is-asleep');
+  $('sleep').hidden = true;
+  appCall('setAwake', true);
+  if (forAlert) appCall('wake'); // switch the screen on if the phone had turned it off
+  keepAwake();
+  invalidate();
+}
+window.dbWake = () => { if (sleeping) wakeUp(false); else lastTouch = Date.now(); }; // the app calls this on a shake
 
 /* ---------- main loop ---------- */
 
@@ -1126,6 +1501,7 @@ function tick() {
   const now = new Date();
   const night = nightNow(now);
   setNight(night);
+  maybeSleep(now.getTime());
   const minute = `${now.getHours()}:${now.getMinutes()}`;
   if (minute !== lastMinute) {
     lastMinute = minute;
@@ -1133,6 +1509,7 @@ function tick() {
     renderStatus();
     if (night) driftNight();
     else { shiftLayout(); renderWeather(now); }
+    if (stocksOn()) { lastStocksKey = ''; renderStocks(); }
     maybeCheckVersion();
     // A fresh start once a day, while you sleep.
     if (night && navigator.onLine && Date.now() - BOOTED > 20 * 3600000) location.reload();
@@ -1144,6 +1521,7 @@ function tick() {
     renderBus(now);
     maybeFetchBus(now);
     maybeFetchWeather(now);
+    maybeFetchStocks(now);
     wanderBuddies(now.getTime());
   }
 }
@@ -1175,22 +1553,8 @@ function bindUI() {
     tick();
   });
 
-  $('set-close').addEventListener('click', closeSettings);
-  $('set-form').addEventListener('submit', onSave);
-  $('set-form').addEventListener('input', () => setErr('f-err', ''));
-  $('f-q').addEventListener('input', onSearchInput);
-  $('f-near').addEventListener('click', nearMe);
-  $('f-results').addEventListener('click', (e) => {
-    const b = e.target.closest('.result');
-    if (b && draft) pickStop(results[+b.dataset.i]);
-  });
-  $('f-svcs').addEventListener('click', toggleChip);
-  $('f-trips-clear').addEventListener('click', () => {
-    if (!draft) return;
-    draft.trips = [];
-    draft.homeStops = [];
-    renderTripsBox();
-  });
+  bindSetup();
+  $('mk-list').addEventListener('click', onStocksTap);
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && !$('settings').hidden) closeSettings();
@@ -1198,6 +1562,7 @@ function bindUI() {
   });
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) return;
+    if (sleeping) wakeUp(false); // the screen came back on (power button or a shake)
     keepAwake();
     busLastTry = 0;
     tick();
@@ -1227,12 +1592,17 @@ window.deskbuddy = {
     tick();
   },
   trip(min = TRIP_MINUTES) { tripUntil = Date.now() + min * 60000; invalidate(); tick(); },
-  page(name) { if (PAGES.includes(name)) { manualUntil = Date.now() + MANUAL_HOLD; showPage(name, name === 'bus' ? 1 : -1); } },
+  page(name) { if (pages().includes(name)) { manualUntil = Date.now() + MANUAL_HOLD; showPage(name, name === 'bus' ? 1 : -1); } },
   plan: () => plan(Date.now()),
   say,
   mood: setMood,
+  // e.g. deskbuddy.quotes({ VOO: { c: 612.3, pc: 610, d: 2.3, dp: 0.38 } }, { session: 'regular' })
+  quotes(map, status) { Object.assign(quotes, map || {}); if (status) market = status; lastStocksKey = ''; renderStocks(); },
   // e.g. deskbuddy.weather({ weather_code: 61 }) to see the rain look
   weather(patch) { if (wx && wx.current && patch) Object.assign(wx.current, patch); invalidate(); renderWeather(new Date()); tick(); return wx && wx.current; },
+  sleep: () => goToSleep(),
+  get asleep() { return sleeping; },
+  ageAlert(ms) { if (alertFor) alertFor.since -= ms; tick(); }, // pretend "Leave now" has been up for ms longer
 };
 
 fitStage();
@@ -1242,6 +1612,10 @@ addBuddy('card', $('floor-card'), { mood: 'idle', page: 'bus', wander: true });
 addBuddy('night', $('perch-night'), { mood: 'sleep' });
 addBuddy('takeover', $('to-track'), { mood: 'run', walking: true });
 bindUI();
+renderDots();
+renderStocks();
+watchBattery();
+renderBattery();
 renderStatus();
 keepAwake();
 registerSW();

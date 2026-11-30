@@ -9,7 +9,7 @@
 <title>Deskbuddy</title>
 <link rel="manifest" href="manifest.json">
 <link rel="icon" type="image/png" href="icon-192.png">
-<link rel="stylesheet" href="style.css?v=6">
+<link rel="stylesheet" href="style.css?v=7">
 </head>
 <body>
 <div id="viewport" class="viewport">
@@ -23,12 +23,13 @@
         </div>
         <div id="sb-date" class="sb-date"></div>
         <div id="sb-line" class="sb-line"></div>
+        <div class="batt clock-batt"></div>
       </section>
 
       <section id="page-bus" class="page" aria-label="Bus" aria-hidden="true">
         <header class="top">
           <div id="bus-title" class="title">Bus</div>
-          <div class="top-chip"><span id="status-dot" class="dot" role="img" aria-label="Status"></span><span id="top-time" class="top-time num"></span></div>
+          <div class="top-chip"><span id="status-dot" class="dot" role="img" aria-label="Status"></span><span id="top-time" class="top-time num"></span><span class="batt"></span></div>
         </header>
         <div class="wrap">
           <div id="bus-main" class="card main" role="button" tabindex="0" aria-label="Bus countdown">
@@ -48,12 +49,30 @@
         </div>
       </section>
 
+      <section id="page-stocks" class="page" aria-label="Stocks" aria-hidden="true">
+        <header class="top">
+          <div class="title">Markets</div>
+          <div class="top-chip"><span id="mk-status"></span><span class="batt"></span></div>
+        </header>
+        <div class="mk-grid">
+          <div class="card mk-chart">
+            <div id="mk-sym" class="mk-sym"></div>
+            <div id="mk-px" class="mk-px num"></div>
+            <div id="mk-ch" class="mk-ch num"></div>
+            <svg id="mk-svg" class="mk-svg" viewBox="0 0 600 220" aria-hidden="true"></svg>
+          </div>
+          <div id="mk-list" class="mk-list"></div>
+        </div>
+      </section>
+
       <button id="dots" class="dots" type="button" aria-label="Switch page"><i class="on"></i><i></i></button>
     </div>
 
     <div id="night" class="night" hidden>
       <div id="night-group" class="night-group"><span id="night-time" class="num"></span><div id="perch-night" class="perch-night"></div></div>
     </div>
+
+    <div id="sleep" class="sleep" hidden></div>
 
     <div id="takeover" class="takeover" role="alert" hidden>
       <div id="to-walk" class="to-walk"></div>
@@ -77,32 +96,43 @@
     <p class="lead">Press and hold anywhere on the dashboard to come back here.</p>
 
     <fieldset>
-      <legend>Your bus stop</legend>
+      <legend>Your bus stops</legend>
+      <div id="f-stops" class="list"></div>
       <div class="search">
-        <input id="f-q" type="search" placeholder="Stop name, road or 5-digit code" autocomplete="off" enterkeyhint="search" aria-label="Find a bus stop">
+        <input id="f-q" type="search" placeholder="Add a stop: name, road or 5-digit code" autocomplete="off" enterkeyhint="search" aria-label="Add a bus stop">
         <button id="f-near" class="btn" type="button">Near me</button>
       </div>
       <p id="f-stop-err" class="err" role="alert"></p>
       <div id="f-results" class="results"></div>
-      <div id="f-picked"></div>
-    </fieldset>
-
-    <fieldset id="f-trips-box" hidden>
-      <legend>Destinations</legend>
-      <p id="f-trips" class="trips-list"></p>
-      <p class="hint">Watching: <span id="f-home"></span>. Set by your setup link.</p>
-      <button id="f-trips-clear" class="btn" type="button">Remove destinations</button>
+      <p class="hint">Add every stop you use, on both sides of the road, and set how many minutes each is from home. The first one is your main stop.</p>
     </fieldset>
 
     <fieldset>
+      <legend>Places you go</legend>
+      <div id="f-dests" class="list"></div>
+      <input id="f-dq" type="search" placeholder="Add a place: stop name, road or code" autocomplete="off" enterkeyhint="search" aria-label="Add a place you go">
+      <p id="f-dest-err" class="err" role="alert"></p>
+      <div id="f-dresults" class="results"></div>
+      <p class="hint">The bus page shows the next bus to each place and tells you when to leave. With no places, it shows every bus at your main stop.</p>
+    </fieldset>
+
+    <fieldset id="f-svcs-box">
       <legend>Services to show</legend>
       <div id="f-svcs" class="chips"></div>
       <p class="hint">Pick the ones you take. None picked shows them all.</p>
     </fieldset>
 
     <fieldset class="grid">
-      <label>Walk to the stop (min)<input id="f-walk" type="number" min="0" max="30" step="1" inputmode="numeric"></label>
       <label>Extra buffer (min)<input id="f-buffer" type="number" min="0" max="10" step="1" inputmode="numeric"></label>
+    </fieldset>
+
+    <fieldset>
+      <legend>Stocks</legend>
+      <div class="grid">
+        <label>Tickers<input id="f-stocks" type="text" placeholder="VOO, QQQ, NVDA" autocomplete="off" autocapitalize="characters" spellcheck="false"></label>
+        <label>Finnhub API key<input id="f-fhkey" type="text" placeholder="Free from finnhub.io" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+      </div>
+      <p class="hint">Up to 6 US stocks or ETFs. Get a free key at finnhub.io; it stays on this device.</p>
     </fieldset>
 
     <fieldset>
@@ -122,8 +152,9 @@
         <label>Until<input id="f-ne" type="time"></label>
         <label>Clock<select id="f-h12"><option value="12">12-hour</option><option value="24">24-hour</option></select></label>
         <label>Pages<select id="f-rotate"><option value="on">Rotate</option><option value="off">Stay put</option></select></label>
+        <label>Screen<select id="f-sleep"><option value="on">Sleep when quiet</option><option value="off">Always on</option></select></label>
       </div>
-      <p class="hint">Rotate switches between the clock and bus pages on its own. Swipe or tap the dots to switch yourself.</p>
+      <p class="hint">Rotate moves between the pages on its own; swipe or tap the dots to switch yourself. Sleep when quiet: after a minute with no touch the screen goes black (kind to the OLED); a touch, a shake (in the app) or a leave-now alert brings it back.</p>
     </fieldset>
 
     <p id="f-status" class="hint"></p>
@@ -135,6 +166,6 @@
   </form>
 </div>
 
-<script src="app.js?v=6"></script>
+<script src="app.js?v=7"></script>
 </body>
 </html>
