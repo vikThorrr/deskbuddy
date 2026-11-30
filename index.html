@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<meta name="color-scheme" content="dark">
+<meta name="description" content="Desk display: clock, weather and your next bus.">
+<title>Deskbuddy</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" type="image/png" href="icon-192.png">
+<link rel="stylesheet" href="style.css?v=3">
+</head>
+<body>
+<div id="viewport" class="viewport">
+  <div id="stage" class="stage">
+    <div class="shift">
+
+      <section id="page-clock" class="page clock on" aria-label="Clock">
+        <div class="sb-wrap">
+          <div id="sb-time" class="sb-time num">--:--</div>
+          <div id="perch-clock" class="perch"></div>
+        </div>
+        <div id="sb-date" class="sb-date"></div>
+        <div id="sb-line" class="sb-line"></div>
+      </section>
+
+      <section id="page-bus" class="page" aria-label="Bus" aria-hidden="true">
+        <header class="top">
+          <div id="bus-title" class="title">Bus</div>
+          <div class="top-chip"><span id="status-dot" class="dot" role="img" aria-label="Status"></span><span id="top-time" class="top-time num"></span></div>
+        </header>
+        <div class="wrap">
+          <div id="bus-main" class="card main" role="button" tabindex="0" aria-label="Bus countdown">
+            <div id="main-label" class="main-label"></div>
+            <div id="main-big" class="main-big num"></div>
+            <div id="main-svc" class="svc"></div>
+            <div id="floor-card" class="floor"></div>
+            <div class="main-foot">
+              <div id="main-meta" class="main-meta"></div>
+              <div id="main-hint" class="main-hint"></div>
+            </div>
+          </div>
+          <div class="side">
+            <div id="side-rows" class="side-rows"></div>
+            <div id="wx-row" class="card wx-row" hidden><span id="wx-icon" class="wx-icon" aria-hidden="true"></span><span id="wx-text"></span></div>
+          </div>
+        </div>
+      </section>
+
+      <button id="dots" class="dots" type="button" aria-label="Switch page"><i class="on"></i><i></i></button>
+    </div>
+
+    <div id="night" class="night" hidden>
+      <div id="night-group" class="night-group"><span id="night-time" class="num"></span><div id="perch-night" class="perch-night"></div></div>
+    </div>
+
+    <div id="takeover" class="takeover" role="alert" hidden>
+      <div id="to-walk" class="to-walk"></div>
+      <div class="to-title">Leave now</div>
+      <div id="to-detail" class="to-detail"></div>
+      <div id="to-next" class="to-next"></div>
+      <div id="to-track" class="to-track"></div>
+      <div class="to-hint">Tap to dismiss</div>
+    </div>
+  </div>
+</div>
+
+<div id="settings" class="sheet" role="dialog" aria-modal="true" aria-labelledby="set-title" hidden>
+  <form id="set-form" class="sheet-inner" novalidate>
+    <header class="sheet-head">
+      <h2 id="set-title">Setup</h2>
+      <button id="set-close" class="icon-btn" type="button" aria-label="Close setup">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </header>
+    <p class="lead">Press and hold anywhere on the dashboard to come back here.</p>
+
+    <fieldset>
+      <legend>Your bus stop</legend>
+      <div class="search">
+        <input id="f-q" type="search" placeholder="Stop name, road or 5-digit code" autocomplete="off" enterkeyhint="search" aria-label="Find a bus stop">
+        <button id="f-near" class="btn" type="button">Near me</button>
+      </div>
+      <p id="f-stop-err" class="err" role="alert"></p>
+      <div id="f-results" class="results"></div>
+      <div id="f-picked"></div>
+    </fieldset>
+
+    <fieldset>
+      <legend>Services to show</legend>
+      <div id="f-svcs" class="chips"></div>
+      <p class="hint">Pick the ones you take. None picked shows them all.</p>
+    </fieldset>
+
+    <fieldset class="grid">
+      <label>Walk to the stop (min)<input id="f-walk" type="number" min="0" max="30" step="1" inputmode="numeric"></label>
+      <label>Extra buffer (min)<input id="f-buffer" type="number" min="0" max="10" step="1" inputmode="numeric"></label>
+    </fieldset>
+
+    <fieldset>
+      <legend>Commute alerts</legend>
+      <div class="grid">
+        <label>From<input id="f-cs" type="time"></label>
+        <label>To<input id="f-ce" type="time"></label>
+        <label>Days<select id="f-cd"><option value="weekdays">Mon–Fri</option><option value="daily">Every day</option><option value="off">Off</option></select></label>
+      </div>
+      <p class="hint">In this window the bus page stays up, counts down to when you should leave, and goes full screen when it’s time.</p>
+    </fieldset>
+
+    <fieldset>
+      <legend>Display</legend>
+      <div class="grid">
+        <label>Night from<input id="f-ns" type="time"></label>
+        <label>Until<input id="f-ne" type="time"></label>
+        <label>Clock<select id="f-h12"><option value="12">12-hour</option><option value="24">24-hour</option></select></label>
+        <label>Pages<select id="f-rotate"><option value="on">Rotate</option><option value="off">Stay put</option></select></label>
+      </div>
+      <p class="hint">Rotate switches between the clock and bus pages on its own. Swipe or tap the dots to switch yourself.</p>
+    </fieldset>
+
+    <p id="f-status" class="hint"></p>
+    <p id="f-err" class="err" role="alert"></p>
+    <div class="sheet-foot">
+      <span id="f-version" class="hint"></span>
+      <button class="btn primary" type="submit">Save</button>
+    </div>
+  </form>
+</div>
+
+<script src="app.js?v=3"></script>
+</body>
+</html>
